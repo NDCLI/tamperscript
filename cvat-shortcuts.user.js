@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh và Edit mask
 // @namespace    cvat-internal-shortcuts
-// @version      1.9.4
-// @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush; chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
+// @version      1.9.5
+// @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
 // @match        https://app.cvat.ai/*
@@ -647,10 +647,43 @@
     } else control.click();
   }
 
-  function handleLabelShortcut(event) {
-    if (event.isComposing) return;
+  function handleTabLock(event) {
+    if (event.type !== 'keydown' || keyName(event) !== 'Tab' || isEditing(event.target) ||
+      !document.querySelector('.cvat-standard-workspace .cvat-objects-sidebar') ||
+      [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], .ant-modal')].some(isVisible)
+    ) return false;
 
-    if (document.getElementById('cvat-shortcut-settings')) return;
+    let sequences;
+    try {
+      const settings = JSON.parse(localStorage.getItem('clientSettings'));
+      sequences = settings?.shortcuts?.keyMap?.SWITCH_LOCK?.sequences;
+    } catch {
+      // Dùng phím mặc định khi CVAT chưa lưu cấu hình hợp lệ.
+    }
+    const useNativeTab = Array.isArray(sequences) && sequences.includes('tab');
+    if (Array.isArray(sequences) && !useNativeTab && !sequences.includes('l')) return false;
+
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (!event.repeat) {
+      const keyCode = useNativeTab ? 9 : 76;
+      // Gửi tới bộ xử lý phím của CVAT, bỏ qua nút đang có focus.
+      document.dispatchEvent(new KeyboardEvent('keydown', {
+        key: useNativeTab ? 'Tab' : 'l',
+        code: useNativeTab ? 'Tab' : 'KeyL',
+        keyCode,
+        which: keyCode,
+        bubbles: true,
+        cancelable: true,
+      }));
+    }
+    return true;
+  }
+
+  function handleLabelShortcut(event) {
+    if (event.isComposing || event.target === document) return;
+
+    if (document.getElementById('cvat-shortcut-settings') || handleTabLock(event)) return;
     if (event.type === 'pointerdown' && (!(event.target instanceof Element) ||
       !event.target.closest('#cvat_canvas_wrapper, .cvat-brush-tools-toolbox'))) return;
     const rectKey = maskSettings.rectangle;
