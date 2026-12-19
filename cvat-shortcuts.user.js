@@ -1,11 +1,12 @@
 // ==UserScript==
-// @name         CVAT - khóa zoom, Switch label nhanh và Edit mask
+// @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Chống tràn
 // @namespace    cvat-internal-shortcuts
-// @version      1.9.5
-// @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
+// @version      2.0.0
+// @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Chống tràn/Ghi đè mask (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
 // @match        https://app.cvat.ai/*
+// @match        https://author-enclosed-backing-indication.trycloudflare.com/*
 // @run-at       document-start
 // @grant        none
 // @updateURL    https://raw.githubusercontent.com/NDCLI/tamperscript/main/cvat-shortcuts.user.js
@@ -20,6 +21,7 @@
     'http://10.43.2.147:8080',
     'http://10.43.2.12:8080',
     'https://app.cvat.ai',
+    'https://author-enclosed-backing-indication.trycloudflare.com',
   ].includes(location.origin)) return;
 
   const wait = (ms) =>
@@ -32,6 +34,737 @@
       target.isContentEditable ||
       Boolean(target.closest('input, textarea, select, [role="textbox"]'))
     );
+  }
+
+  // =========================================================================
+  // MODULE CHỐNG TRÀN / GHI ĐÈ MASK (Whitelist + Bảo vệ % + Hoàn tác + API Hook)
+  // =========================================================================
+  const ANTISPILL_STORAGE_KEY = 'cvat-tools-antispill-settings-v1';
+  const ANTISPILL_MAX_MASK_PIXELS = 40_000_000;
+  const ANTISPILL_MODE_ORDER = ['clip_new', 'cut_others', 'off'];
+  const ANTISPILL_MODE_META = {
+    clip_new: { icon: '🛡', label: 'Chống tràn', short: 'Chống tràn', color: '#10b981' },
+    cut_others: { icon: '✂', label: 'Ghi đè', short: 'Ghi đè', color: '#f59e0b' },
+    off: { icon: '○', label: 'Tắt', short: 'Tắt', color: '#94a3b8' },
+  };
+  const DEFAULT_ALLOWED_OVERLAP_PAIRS = [
+    'head|person',
+    'licenseplate|vehicle',
+    'car|licenseplate',
+    'car|person',
+    'person|vehicle',
+    'bicycle|person',
+    'motorbike|person',
+  ];
+  const DEFAULT_ANTISPILL_SETTINGS = {
+    mode: 'clip_new', // 'clip_new' | 'cut_others' | 'off'
+    allowedPairs: [...DEFAULT_ALLOWED_OVERLAP_PAIRS],
+    applySameLabel: false,
+    maxCutPercent: 40,
+  };
+
+  function normalizeLabelPair(a, b) {
+    return [String(a || '').trim().toLowerCase(), String(b || '').trim().toLowerCase()].sort().join('|');
+  }
+
+  function loadAntispillSettings() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(ANTISPILL_STORAGE_KEY));
+      if (!raw || typeof raw !== 'object') {
+        return { ...DEFAULT_ANTISPILL_SETTINGS, allowedPairs: [...DEFAULT_ALLOWED_OVERLAP_PAIRS] };
+      }
+      return {
+        mode: ANTISPILL_MODE_ORDER.includes(raw.mode) ? raw.mode : DEFAULT_ANTISPILL_SETTINGS.mode,
+        allowedPairs: Array.isArray(raw.allowedPairs)
+          ? [...new Set(raw.allowedPairs.filter((s) => typeof s === 'string' && s.includes('|')).map((s) => {
+              const [x, y] = s.split('|');
+              return normalizeLabelPair(x, y);
+            }))]
+          : [...DEFAULT_ALLOWED_OVERLAP_PAIRS],
+        applySameLabel: typeof raw.applySameLabel === 'boolean' ? raw.applySameLabel : false,
+        maxCutPercent: typeof raw.maxCutPercent === 'number' && Number.isFinite(raw.maxCutPercent)
+          ? Math.max(5, Math.min(100, Math.round(raw.maxCutPercent)))
+          : DEFAULT_ANTISPILL_SETTINGS.maxCutPercent,
+      };
+    } catch {
+      return { ...DEFAULT_ANTISPILL_SETTINGS, allowedPairs: [...DEFAULT_ALLOWED_OVERLAP_PAIRS] };
+    }
+  }
+
+  let antispillSettings = loadAntispillSettings();
+  let lastCutUndo = null;
+  let cachedJobId = null;
+  let cachedTaskId = null;
+  const cachedLabelNameById = new Map();
+  const cachedJobShapes = new Map(); // shapeId -> shape
+  let shapesLoadedForJob = null;
+  let isProcessingInternalPatch = false;
+  let antispillPopoverEl = null;
+
+  function saveAntispillSettings(next) {
+    antispillSettings = next;
+    try {
+      localStorage.setItem(ANTISPILL_STORAGE_KEY, JSON.stringify(next));
+    } catch { /* optional */ }
+    updateAntispillHeaderButton();
+  }
+
+  function parseCvatRouteIds() {
+    const m = location.pathname.match(/\/tasks\/(\d+)\/jobs\/(\d+)/);
+    if (!m) return { taskId: null, jobId: null };
+    return { taskId: Number(m[1]), jobId: Number(m[2]) };
+  }
+
+  function getCookieValue(name) {
+    const m = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]*)`));
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
+  function getActiveFrameNumber() {
+    const input =
+      document.querySelector('.cvat-player-frame-selector input') ||
+      document.querySelector('input[aria-label*="frame" i]') ||
+      document.querySelector('.cvat-player-filename-wrapper input');
+    if (input) {
+      const val = parseInt(input.value, 10);
+      if (Number.isInteger(val) && val >= 0) return val;
+    }
+    return null;
+  }
+
+  function getCachedLabelName(labelId) {
+    return cachedLabelNameById.get(Number(labelId)) || `label_${labelId}`;
+  }
+
+  function isMaskOverlapAllowed(labelA, labelB) {
+    const a = String(labelA || '').trim().toLowerCase();
+    const b = String(labelB || '').trim().toLowerCase();
+    if (a === b && !antispillSettings.applySameLabel) return true;
+    return antispillSettings.allowedPairs.includes(normalizeLabelPair(a, b));
+  }
+
+  function isCvatMaskShape(shape) {
+    return Boolean(
+      shape &&
+      shape.type === 'mask' &&
+      !shape.outside &&
+      Array.isArray(shape.points) &&
+      shape.points.length >= 5,
+    );
+  }
+
+  function decodeCvatMaskShape(shape) {
+    if (!isCvatMaskShape(shape)) return null;
+    const pts = shape.points;
+    const left = Math.round(pts[pts.length - 4]);
+    const top = Math.round(pts[pts.length - 3]);
+    const right = Math.round(pts[pts.length - 2]);
+    const bottom = Math.round(pts[pts.length - 1]);
+    const width = right - left + 1;
+    const height = bottom - top + 1;
+    const total = width * height;
+    if (width <= 0 || height <= 0 || total > ANTISPILL_MAX_MASK_PIXELS) return null;
+
+    const rle = pts.slice(0, -4);
+    const data = new Uint8Array(total);
+    let offset = 0;
+    let fg = false;
+    for (let i = 0; i < rle.length; i++) {
+      const run = Math.max(0, Math.floor(rle[i]));
+      const stop = Math.min(total, offset + run);
+      if (fg && stop > offset) data.fill(1, offset, stop);
+      offset = stop;
+      fg = !fg;
+      if (offset >= total) break;
+    }
+    return { left, top, right, bottom, width, height, data };
+  }
+
+  function encodeGridToCvatPoints(data, gridWidth, gridHeight, offsetLeft, offsetTop) {
+    let minX = gridWidth;
+    let minY = gridHeight;
+    let maxX = -1;
+    let maxY = -1;
+    for (let y = 0; y < gridHeight; y++) {
+      const row = y * gridWidth;
+      for (let x = 0; x < gridWidth; x++) {
+        if (data[row + x]) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < minX || maxY < minY) return null;
+
+    const tightW = maxX - minX + 1;
+    const tightH = maxY - minY + 1;
+    const rle = [];
+    let cur = 0;
+    let run = 0;
+    for (let y = minY; y <= maxY; y++) {
+      const row = y * gridWidth;
+      for (let x = minX; x <= maxX; x++) {
+        const val = data[row + x] ? 1 : 0;
+        if (val === cur) {
+          run += 1;
+        } else {
+          rle.push(run);
+          cur = val;
+          run = 1;
+        }
+      }
+    }
+    rle.push(run);
+    const left = offsetLeft + minX;
+    const top = offsetTop + minY;
+    return [...rle, left, top, left + tightW - 1, top + tightH - 1];
+  }
+
+  function maskBboxIntersects(a, b) {
+    return a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
+  }
+
+  function processCvatMaskOverlap(targetShape, otherShapes, mode) {
+    const target = decodeCvatMaskShape(targetShape);
+    if (!target) return { clippedPixels: 0, newPoints: null, targetModified: false, cuts: [], skipped: [] };
+
+    const targetLabel = getCachedLabelName(targetShape.label_id);
+    let clippedPixels = 0;
+    let targetModified = false;
+    const cuts = [];
+    const skipped = [];
+
+    for (let i = 0; i < otherShapes.length; i++) {
+      const otherShape = otherShapes[i];
+      if (!isCvatMaskShape(otherShape)) continue;
+      if (Number(otherShape.frame) !== Number(targetShape.frame)) continue;
+      if (targetShape.id != null && otherShape.id === targetShape.id) continue;
+      const otherLabel = getCachedLabelName(otherShape.label_id);
+      if (isMaskOverlapAllowed(targetLabel, otherLabel)) continue;
+
+      const other = decodeCvatMaskShape(otherShape);
+      if (!other || !maskBboxIntersects(target, other)) continue;
+
+      const x1 = Math.max(target.left, other.left);
+      const y1 = Math.max(target.top, other.top);
+      const x2 = Math.min(target.right, other.right);
+      const y2 = Math.min(target.bottom, other.bottom);
+
+      if (mode === 'clip_new') {
+        for (let y = y1; y <= y2; y++) {
+          const tRow = (y - target.top) * target.width;
+          const oRow = (y - other.top) * other.width;
+          for (let x = x1; x <= x2; x++) {
+            const ti = tRow + (x - target.left);
+            const oi = oRow + (x - other.left);
+            if (target.data[ti] && other.data[oi]) {
+              target.data[ti] = 0;
+              clippedPixels += 1;
+              targetModified = true;
+            }
+          }
+        }
+      } else if (mode === 'cut_others') {
+        let origPx = 0;
+        let cutPx = 0;
+        for (let y = 0; y < other.height; y++) {
+          const row = y * other.width;
+          for (let x = 0; x < other.width; x++) {
+            if (other.data[row + x]) origPx += 1;
+          }
+        }
+        for (let y = y1; y <= y2; y++) {
+          const tRow = (y - target.top) * target.width;
+          const oRow = (y - other.top) * other.width;
+          for (let x = x1; x <= x2; x++) {
+            const ti = tRow + (x - target.left);
+            const oi = oRow + (x - other.left);
+            if (target.data[ti] && other.data[oi]) {
+              other.data[oi] = 0;
+              cutPx += 1;
+            }
+          }
+        }
+        if (cutPx === 0) continue;
+        const pct = origPx > 0 ? (cutPx / origPx) * 100 : 100;
+        if (cutPx >= origPx) {
+          skipped.push({ id: otherShape.id, label: otherLabel, reason: 'empty' });
+          continue;
+        }
+        if (pct > antispillSettings.maxCutPercent) {
+          skipped.push({ id: otherShape.id, label: otherLabel, reason: 'threshold', pct });
+          continue;
+        }
+        const nextPoints = encodeGridToCvatPoints(other.data, other.width, other.height, other.left, other.top);
+        if (!nextPoints) {
+          skipped.push({ id: otherShape.id, label: otherLabel, reason: 'empty' });
+          continue;
+        }
+        cuts.push({
+          original: { ...otherShape, points: [...otherShape.points] },
+          updated: { ...otherShape, points: nextPoints },
+          removedPixels: cutPx,
+          label: otherLabel,
+        });
+      }
+    }
+
+    const newPoints = targetModified
+      ? encodeGridToCvatPoints(target.data, target.width, target.height, target.left, target.top)
+      : null;
+
+    return { clippedPixels, newPoints, targetModified, cuts, skipped };
+  }
+
+  function showAntispillToast(text, tone = 'info', duration = 3800) {
+    let wrap = document.getElementById('cvat-antispill-toast-wrap');
+    if (!wrap) {
+      wrap = document.createElement('div');
+      wrap.id = 'cvat-antispill-toast-wrap';
+      wrap.style.cssText = 'position:fixed;bottom:18px;right:18px;z-index:2147483646;display:flex;flex-direction:column;gap:6px;pointer-events:none;font:12.5px "Segoe UI",system-ui,sans-serif;';
+      (document.body || document.documentElement).appendChild(wrap);
+    }
+    const el = document.createElement('div');
+    const palette = tone === 'success'
+      ? { bg: '#065f46', bd: '#10b981', fg: '#ecfdf5' }
+      : tone === 'warn'
+        ? { bg: '#92400e', bd: '#f59e0b', fg: '#fffbeb' }
+        : { bg: '#1e293b', bd: '#475569', fg: '#f8fafc' };
+    el.style.cssText = `background:${palette.bg};border:1px solid ${palette.bd};color:${palette.fg};padding:8px 12px;border-radius:8px;font-weight:500;box-shadow:0 8px 24px rgba(0,0,0,0.35);max-width:360px;line-height:1.4;pointer-events:auto;`;
+    el.textContent = text;
+    wrap.appendChild(el);
+    setTimeout(() => el.remove(), duration);
+  }
+
+  function ingestCvatLabels(data) {
+    const list = Array.isArray(data) ? data : (data && Array.isArray(data.results) ? data.results : []);
+    for (const lbl of list) {
+      if (lbl && Number.isInteger(lbl.id) && typeof lbl.name === 'string') {
+        cachedLabelNameById.set(lbl.id, lbl.name);
+      }
+    }
+  }
+
+  function ingestCvatAnnotations(jobId, data) {
+    if (!data || !Array.isArray(data.shapes)) return;
+    if (jobId !== cachedJobId) {
+      cachedJobId = jobId;
+      cachedJobShapes.clear();
+    }
+    for (const shape of data.shapes) {
+      if (shape && Number.isInteger(shape.id)) {
+        cachedJobShapes.set(shape.id, shape);
+      }
+    }
+    shapesLoadedForJob = jobId;
+  }
+
+  const origNativeFetch = window.fetch.bind(window);
+
+  async function ensureAntispillData(jobId, taskId) {
+    const headers = { Accept: 'application/vnd.cvat+json, application/json' };
+    if (cachedLabelNameById.size === 0 && taskId) {
+      try {
+        const res = await origNativeFetch(`/api/labels?task_id=${taskId}&page_size=1000`, { credentials: 'same-origin', headers });
+        if (res.ok) ingestCvatLabels(await res.json());
+      } catch { /* ignore */ }
+    }
+    if (shapesLoadedForJob !== jobId && jobId) {
+      try {
+        const res = await origNativeFetch(`/api/jobs/${jobId}/annotations`, { credentials: 'same-origin', headers });
+        if (res.ok) ingestCvatAnnotations(jobId, await res.json());
+      } catch { /* ignore */ }
+    }
+  }
+
+  async function patchCvatJobShapes(jobId, shapes, action = 'update') {
+    if (!jobId || !shapes.length) return null;
+    isProcessingInternalPatch = true;
+    try {
+      const csrf = getCookieValue('csrftoken');
+      const res = await origNativeFetch(`/api/jobs/${jobId}/annotations?action=${action}`, {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/vnd.cvat+json, application/json',
+          ...(csrf ? { 'X-CSRFToken': csrf } : {}),
+        },
+        body: JSON.stringify({ shapes, tracks: [], tags: [] }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      if (Array.isArray(json?.shapes)) {
+        for (const s of json.shapes) {
+          if (Number.isInteger(s.id)) cachedJobShapes.set(s.id, s);
+        }
+      }
+      return json;
+    } finally {
+      isProcessingInternalPatch = false;
+    }
+  }
+
+  function transformOutgoingCvatAnnotations(jobId, bodyObj) {
+    if (antispillSettings.mode === 'off' || !bodyObj || !Array.isArray(bodyObj.shapes) || bodyObj.shapes.length === 0) {
+      return { modified: false, bodyObj };
+    }
+    const mode = antispillSettings.mode;
+    const allOtherShapes = [...cachedJobShapes.values()];
+    let totalClipped = 0;
+    let bodyModified = false;
+    const pendingCuts = [];
+    const totalSkipped = [];
+
+    for (let i = 0; i < bodyObj.shapes.length; i++) {
+      const shape = bodyObj.shapes[i];
+      if (!isCvatMaskShape(shape)) continue;
+      const result = processCvatMaskOverlap(shape, allOtherShapes, mode);
+      if (mode === 'clip_new' && result.targetModified && result.newPoints) {
+        bodyObj.shapes[i] = { ...shape, points: result.newPoints };
+        totalClipped += result.clippedPixels;
+        bodyModified = true;
+      } else if (mode === 'cut_others') {
+        if (result.cuts.length > 0) pendingCuts.push(...result.cuts);
+        if (result.skipped.length > 0) totalSkipped.push(...result.skipped);
+      }
+    }
+
+    if (totalClipped > 0) {
+      showAntispillToast(`🛡 Đã chống tràn ${totalClipped.toLocaleString()} px (giữ nguyên mask cũ).`, 'success');
+    }
+    if (pendingCuts.length > 0) {
+      const dedup = new Map();
+      for (const c of pendingCuts) dedup.set(c.updated.id, c);
+      const uniqueCuts = [...dedup.values()];
+      setTimeout(async () => {
+        try {
+          lastCutUndo = { jobId, shapes: uniqueCuts.map((c) => c.original) };
+          await patchCvatJobShapes(jobId, uniqueCuts.map((c) => c.updated), 'update');
+          const totalPx = uniqueCuts.reduce((s, c) => s + c.removedPixels, 0);
+          showAntispillToast(
+            `✂ Đã cắt ${totalPx.toLocaleString()} px khỏi ${uniqueCuts.length} mask khác${totalSkipped.length ? ` (bỏ qua ${totalSkipped.length} mask vượt ngưỡng)` : ''}. Nhấn F5 để làm mới biên.`,
+            'warn',
+            5500,
+          );
+        } catch (err) {
+          showAntispillToast(`Lỗi khi cắt mask khác: ${err.message}`, 'warn');
+        }
+      }, 150);
+    } else if (totalSkipped.length > 0) {
+      showAntispillToast(`⚠ Bỏ qua cắt ${totalSkipped.length} mask khác vì vượt ngưỡng ${antispillSettings.maxCutPercent}% hoặc sẽ xóa trắng.`, 'warn');
+    }
+
+    return { modified: bodyModified, bodyObj };
+  }
+
+  async function cleanCurrentFrameMasks() {
+    const { taskId, jobId } = parseCvatRouteIds();
+    if (!jobId) {
+      showAntispillToast('Hãy mở một Job CVAT trước.', 'warn');
+      return;
+    }
+    const frameNum = getActiveFrameNumber();
+    if (frameNum === null) {
+      showAntispillToast('Không xác định được số frame hiện tại.', 'warn');
+      return;
+    }
+    showAntispillToast(`Đang quét mask trên Frame ${frameNum}…`, 'info', 2000);
+    await ensureAntispillData(jobId, taskId);
+    const frameMasks = [...cachedJobShapes.values()].filter(
+      (s) => isCvatMaskShape(s) && Number(s.frame) === frameNum,
+    );
+    if (frameMasks.length < 2) {
+      showAntispillToast(`Frame ${frameNum} có ít hơn 2 mask.`, 'info');
+      return;
+    }
+    const sorted = [...frameMasks].sort((a, b) => {
+      const da = decodeCvatMaskShape(a);
+      const db = decodeCvatMaskShape(b);
+      return ((da ? da.width * da.height : 0) - (db ? db.width * db.height : 0));
+    });
+    const updates = new Map();
+    const originals = new Map();
+    let totalRemoved = 0;
+    for (let i = 0; i < sorted.length; i++) {
+      const small = sorted[i];
+      const others = sorted.slice(i + 1).map((s) => updates.get(s.id) || s);
+      const res = processCvatMaskOverlap(small, others, 'cut_others');
+      for (const c of res.cuts) {
+        if (!originals.has(c.original.id)) originals.set(c.original.id, c.original);
+        updates.set(c.updated.id, c.updated);
+        totalRemoved += c.removedPixels;
+      }
+    }
+    if (updates.size === 0) {
+      showAntispillToast(`Frame ${frameNum} không có cặp mask nào vi phạm quy tắc chồng lấn.`, 'success');
+      return;
+    }
+    try {
+      lastCutUndo = { jobId, shapes: [...originals.values()] };
+      await patchCvatJobShapes(jobId, [...updates.values()], 'update');
+      showAntispillToast(`✅ Đã khử ${totalRemoved.toLocaleString()} px trùng trên ${updates.size} mask (Frame ${frameNum}). Nhấn F5 để vẽ lại.`, 'success', 6000);
+    } catch (err) {
+      showAntispillToast(`Lỗi lưu khử đè: ${err.message}`, 'warn');
+    }
+  }
+
+  async function undoLastAntispillCut() {
+    if (!lastCutUndo || !lastCutUndo.shapes.length) {
+      showAntispillToast('Không có lần cắt nào để hoàn tác.', 'info');
+      return;
+    }
+    try {
+      await patchCvatJobShapes(lastCutUndo.jobId, lastCutUndo.shapes, 'update');
+      const count = lastCutUndo.shapes.length;
+      lastCutUndo = null;
+      showAntispillToast(`↩ Đã hoàn tác ${count} mask về trước khi cắt. Nhấn F5 để làm mới.`, 'success', 5000);
+    } catch (err) {
+      showAntispillToast(`Lỗi hoàn tác: ${err.message}`, 'warn');
+    }
+  }
+
+  // Hook BOTH fetch AND XMLHttpRequest (axios/CVAT 2.x) right at document-start
+  window.fetch = async function (input, init) {
+    const url = typeof input === 'string' ? input : (input?.url || '');
+    const method = (init?.method || input?.method || 'GET').toUpperCase();
+    const patchMatch = !isProcessingInternalPatch && method === 'PATCH' && url.match(/\/api\/jobs\/(\d+)\/annotations\?action=(create|update)/);
+    if (patchMatch && typeof init?.body === 'string') {
+      try {
+        const bodyObj = JSON.parse(init.body);
+        const { modified, bodyObj: nextBody } = transformOutgoingCvatAnnotations(Number(patchMatch[1]), bodyObj);
+        if (modified) init = { ...init, body: JSON.stringify(nextBody) };
+      } catch { /* pass through */ }
+    }
+    const res = await origNativeFetch(input, init);
+    try {
+      if (res.ok && method === 'GET') {
+        if (/\/api\/labels/.test(url)) {
+          res.clone().json().then(ingestCvatLabels).catch(() => {});
+        } else if (/\/api\/tasks\/(\d+)(?:\?|$)/.test(url)) {
+          res.clone().json().then((d) => { if (d?.labels) ingestCvatLabels(d.labels); }).catch(() => {});
+        } else {
+          const annMatch = url.match(/\/api\/jobs\/(\d+)\/annotations(?:\?|$)/);
+          if (annMatch) res.clone().json().then((d) => ingestCvatAnnotations(Number(annMatch[1]), d)).catch(() => {});
+        }
+      } else if (res.ok && method === 'PATCH' && /\/api\/jobs\/(\d+)\/annotations/.test(url)) {
+        res.clone().json().then((d) => {
+          if (Array.isArray(d?.shapes)) {
+            for (const s of d.shapes) if (Number.isInteger(s.id)) cachedJobShapes.set(s.id, s);
+          }
+        }).catch(() => {});
+      }
+    } catch { /* ignore */ }
+    return res;
+  };
+
+  const origXhrOpen = XMLHttpRequest.prototype.open;
+  const origXhrSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (method, url) {
+    this.__cvatAsMethod = String(method || 'GET').toUpperCase();
+    this.__cvatAsUrl = String(url || '');
+    return origXhrOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function (body) {
+    const method = this.__cvatAsMethod;
+    const url = this.__cvatAsUrl || '';
+    let nextBody = body;
+    if (!isProcessingInternalPatch && method === 'PATCH' && typeof body === 'string') {
+      const patchMatch = url.match(/\/api\/jobs\/(\d+)\/annotations\?action=(create|update)/);
+      if (patchMatch) {
+        try {
+          const bodyObj = JSON.parse(body);
+          const result = transformOutgoingCvatAnnotations(Number(patchMatch[1]), bodyObj);
+          if (result.modified) nextBody = JSON.stringify(result.bodyObj);
+        } catch { /* pass through */ }
+      }
+    }
+    this.addEventListener('load', function () {
+      try {
+        if (this.status < 200 || this.status >= 300) return;
+        const text = typeof this.responseText === 'string' ? this.responseText : '';
+        if (!text) return;
+        if (method === 'GET') {
+          if (/\/api\/labels/.test(url)) ingestCvatLabels(JSON.parse(text));
+          else if (/\/api\/tasks\/(\d+)(?:\?|$)/.test(url)) {
+            const d = JSON.parse(text);
+            if (d?.labels) ingestCvatLabels(d.labels);
+          } else {
+            const annMatch = url.match(/\/api\/jobs\/(\d+)\/annotations(?:\?|$)/);
+            if (annMatch) ingestCvatAnnotations(Number(annMatch[1]), JSON.parse(text));
+          }
+        } else if (method === 'PATCH' && /\/api\/jobs\/(\d+)\/annotations/.test(url)) {
+          const d = JSON.parse(text);
+          if (Array.isArray(d?.shapes)) {
+            for (const s of d.shapes) if (Number.isInteger(s.id)) cachedJobShapes.set(s.id, s);
+          }
+        }
+      } catch { /* ignore */ }
+    });
+    return origXhrSend.call(this, nextBody);
+  };
+
+  function updateAntispillHeaderButton() {
+    const btn = document.getElementById('cvat-antispill-mode-button');
+    if (!btn) return;
+    const meta = ANTISPILL_MODE_META[antispillSettings.mode];
+    const icon = btn.querySelector('[data-role="icon"]');
+    const label = btn.querySelector('[data-role="label"]');
+    if (icon) {
+      icon.textContent = meta.icon;
+      icon.style.color = meta.color;
+    }
+    if (label) {
+      label.textContent = meta.short;
+      label.style.color = meta.color;
+    }
+    btn.title = `Chế độ chống đè mask: ${meta.label} — Click trái để đổi (Chống tràn → Ghi đè → Tắt) · Alt+M · Chuột phải để mở quy tắc`;
+  }
+
+  function cycleAntispillMode() {
+    const nextIdx = (ANTISPILL_MODE_ORDER.indexOf(antispillSettings.mode) + 1) % ANTISPILL_MODE_ORDER.length;
+    const nextMode = ANTISPILL_MODE_ORDER[nextIdx];
+    saveAntispillSettings({ ...antispillSettings, mode: nextMode });
+    const meta = ANTISPILL_MODE_META[nextMode];
+    showAntispillToast(`Chế độ mask: ${meta.icon} ${meta.label}`, nextMode === 'clip_new' ? 'success' : nextMode === 'cut_others' ? 'warn' : 'info', 2000);
+  }
+
+  function toggleAntispillPopover(anchorEl) {
+    if (antispillPopoverEl) {
+      antispillPopoverEl.remove();
+      antispillPopoverEl = null;
+      return;
+    }
+    const rect = anchorEl.getBoundingClientRect();
+    const pop = document.createElement('div');
+    pop.id = 'cvat-antispill-popover';
+    pop.style.cssText = `position:fixed;top:${Math.round(rect.bottom + 6)}px;left:${Math.max(8, Math.min(window.innerWidth - 332, Math.round(rect.left - 120)))}px;z-index:2147483647;width:324px;background:#111827;border:1px solid #334155;border-radius:10px;padding:12px;color:#f1f5f9;font:12px "Segoe UI",system-ui,sans-serif;box-shadow:0 12px 32px rgba(0,0,0,0.5);display:flex;flex-direction:column;gap:9px;`;
+
+    const renderContent = () => {
+      pop.replaceChildren();
+      const header = document.createElement('div');
+      header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
+      const title = document.createElement('strong');
+      title.textContent = 'Quy tắc chống tràn Mask';
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = '×';
+      closeBtn.style.cssText = 'background:none;border:none;color:#94a3b8;font-size:16px;cursor:pointer;';
+      closeBtn.onclick = () => { pop.remove(); antispillPopoverEl = null; };
+      header.append(title, closeBtn);
+      pop.appendChild(header);
+
+      const actions = document.createElement('div');
+      actions.style.cssText = 'display:flex;gap:6px;';
+      const cleanBtn = document.createElement('button');
+      cleanBtn.type = 'button';
+      cleanBtn.textContent = 'Khử đè frame này';
+      cleanBtn.style.cssText = 'flex:1;padding:6px 8px;border-radius:6px;border:1px solid #10b981;background:#065f46;color:#ecfdf5;font-size:11.5px;font-weight:600;cursor:pointer;';
+      cleanBtn.onclick = () => void cleanCurrentFrameMasks();
+      const undoBtn = document.createElement('button');
+      undoBtn.type = 'button';
+      undoBtn.textContent = 'Hoàn tác cắt';
+      undoBtn.style.cssText = 'padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;font-size:11.5px;font-weight:600;cursor:pointer;';
+      undoBtn.onclick = () => void undoLastAntispillCut();
+      actions.append(cleanBtn, undoBtn);
+      pop.appendChild(actions);
+
+      const wlTitle = document.createElement('div');
+      wlTitle.style.cssText = 'font-size:10.5px;color:#94a3b8;font-weight:700;text-transform:uppercase;letter-spacing:.04em;';
+      wlTitle.textContent = 'Cặp nhãn được phép đè nhau';
+      pop.appendChild(wlTitle);
+
+      const chips = document.createElement('div');
+      chips.style.cssText = 'display:flex;flex-wrap:wrap;gap:4px;max-height:110px;overflow-y:auto;';
+      for (const pair of antispillSettings.allowedPairs) {
+        const chip = document.createElement('span');
+        chip.style.cssText = 'display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:999px;background:#1e3a8a;border:1px solid #3b82f6;color:#dbeafe;font-size:10.5px;';
+        chip.textContent = pair.replace('|', ' ↔ ');
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.textContent = '×';
+        del.style.cssText = 'background:none;border:none;color:#bfdbfe;cursor:pointer;font-size:12px;padding:0;';
+        del.onclick = () => {
+          saveAntispillSettings({ ...antispillSettings, allowedPairs: antispillSettings.allowedPairs.filter((p) => p !== pair) });
+          renderContent();
+        };
+        chip.appendChild(del);
+        chips.appendChild(chip);
+      }
+      pop.appendChild(chips);
+
+      const form = document.createElement('form');
+      form.style.cssText = 'display:flex;gap:4px;';
+      const inA = document.createElement('input');
+      inA.type = 'text';
+      inA.placeholder = 'Nhãn 1';
+      inA.style.cssText = 'flex:1;min-width:0;padding:4px 6px;border-radius:5px;border:1px solid #334155;background:#0f172a;color:#f1f5f9;font-size:11px;';
+      const inB = document.createElement('input');
+      inB.type = 'text';
+      inB.placeholder = 'Nhãn 2';
+      inB.style.cssText = inA.style.cssText;
+      const addBtn = document.createElement('button');
+      addBtn.type = 'submit';
+      addBtn.textContent = 'Thêm';
+      addBtn.style.cssText = 'padding:4px 8px;border-radius:5px;border:none;background:#2563eb;color:#fff;font-size:11px;font-weight:600;cursor:pointer;';
+      form.onsubmit = (e) => {
+        e.preventDefault();
+        const a = inA.value.trim();
+        const b = inB.value.trim();
+        if (!a || !b) return;
+        const p = normalizeLabelPair(a, b);
+        if (!antispillSettings.allowedPairs.includes(p)) {
+          saveAntispillSettings({ ...antispillSettings, allowedPairs: [...antispillSettings.allowedPairs, p] });
+        }
+        renderContent();
+      };
+      form.append(inA, inB, addBtn);
+      pop.appendChild(form);
+
+      const sameLbl = document.createElement('label');
+      sameLbl.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;font-size:11.5px;';
+      const sameChk = document.createElement('input');
+      sameChk.type = 'checkbox';
+      sameChk.checked = antispillSettings.applySameLabel;
+      sameChk.onchange = () => saveAntispillSettings({ ...antispillSettings, applySameLabel: sameChk.checked });
+      const sameTxt = document.createElement('span');
+      sameTxt.textContent = 'Áp dụng chống đè cả mask cùng nhãn';
+      sameLbl.append(sameChk, sameTxt);
+      pop.appendChild(sameLbl);
+
+      const cutRow = document.createElement('label');
+      cutRow.style.cssText = 'display:flex;align-items:center;gap:8px;font-size:11.5px;';
+      const cutLbl = document.createElement('span');
+      cutLbl.textContent = 'Cắt tối đa:';
+      const cutSlider = document.createElement('input');
+      cutSlider.type = 'range';
+      cutSlider.min = '5';
+      cutSlider.max = '100';
+      cutSlider.step = '5';
+      cutSlider.value = String(antispillSettings.maxCutPercent);
+      cutSlider.style.cssText = 'flex:1;';
+      const cutVal = document.createElement('span');
+      cutVal.style.cssText = 'min-width:34px;text-align:right;font-family:monospace;';
+      cutVal.textContent = `${antispillSettings.maxCutPercent}%`;
+      cutSlider.oninput = () => {
+        const v = Number(cutSlider.value);
+        cutVal.textContent = `${v}%`;
+        saveAntispillSettings({ ...antispillSettings, maxCutPercent: v });
+      };
+      cutRow.append(cutLbl, cutSlider, cutVal);
+      pop.appendChild(cutRow);
+
+      const hint = document.createElement('div');
+      hint.style.cssText = 'font-size:10.5px;color:#94a3b8;line-height:1.35;';
+      hint.textContent = 'Tự xử lý khi Save (Ctrl+S) trên CVAT · Alt+M đổi chế độ nhanh.';
+      pop.appendChild(hint);
+    };
+
+    renderContent();
+    document.body.appendChild(pop);
+    antispillPopoverEl = pop;
   }
 
   // Chặn chọn chữ vô tình trên CVAT; giữ Alt để chọn chữ và mở menu copy.
@@ -61,6 +794,13 @@
 
   window.addEventListener('keydown', (event) => {
     setCopyMode(event.altKey || event.key === 'Alt');
+    // Alt+M: đổi nhanh chế độ Chống tràn / Ghi đè / Tắt
+    if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'm' && !isEditing(event.target)) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      cycleAntispillMode();
+      return;
+    }
     // Giữ Ctrl+A trong ô nhập; ngoài ô nhập không chọn toàn bộ chữ trên trang.
     if ((event.ctrlKey || event.metaKey) && !event.altKey &&
       (event.code === 'KeyA' || event.key.toLowerCase() === 'a') &&
@@ -78,6 +818,7 @@
   }, true);
 
   window.addEventListener('contextmenu', (event) => {
+    if (event.target instanceof Element && event.target.closest('#cvat-antispill-mode-button')) return;
     if (!event.altKey && !isEditing(event.target)) event.preventDefault();
     // Không chặn propagation: CVAT vẫn nhận chuột phải để thao tác annotation.
   }, true);
@@ -118,7 +859,6 @@
   }, true);
 
   // Ctrl hoặc Shift + lăn lên tăng 2; lăn xuống giảm 5.
-
   const BRUSH_WHEEL_INCREASE = 2;
   const BRUSH_WHEEL_DECREASE = 5;
 
@@ -175,7 +915,7 @@
     input.dispatchEvent(new Event('input', { bubbles: true }));
   }, { capture: true, passive: false });
 
-    // Hotstring "tr=" -> "licenseplate" + Enter (thay cho AHK)
+  // Hotstring "tr=" -> "licenseplate" + Enter (thay cho AHK)
   const TRIGGER = 'tr=';
   const REPLACEMENT = 'licenseplate';
   const TEXT_FIELD =
@@ -231,7 +971,8 @@
     },
     true
   );
-    function findDropdown(input) {
+
+  function findDropdown(input) {
     const listId =
       input.getAttribute('aria-controls') ||
       input.getAttribute('aria-owns');
@@ -281,7 +1022,6 @@
       '.cvat-objects-sidebar-state-active-item'
     );
 
-    // Không chọn tùy tiện nếu không xác định được một object duy nhất.
     if (activeObjects.length !== 1) {
       console.warn('[CVAT] Hãy chọn một object trong tab Objects.');
       return;
@@ -316,7 +1056,6 @@
         }));
       }
 
-      // Đợi menu mở trước khi tìm kiếm.
       let dropdown = null;
 
       for (let attempt = 0; attempt < 20; attempt++) {
@@ -341,7 +1080,6 @@
       input.focus();
       setSearch(input, labelName);
 
-      // Chờ kết quả tìm kiếm, kể cả nhãn cuối danh sách.
       for (let attempt = 0; attempt < 30; attempt++) {
         await wait(50);
 
@@ -441,6 +1179,7 @@
     const saved = JSON.parse(localStorage.getItem(MASK_STORAGE_KEY));
     if (saved && maskActions.every(([id]) => typeof saved[id] === 'string')) maskSettings = saved;
   } catch (error) { console.warn('[CVAT] Không đọc được cấu hình mask:', error); }
+
   function openSettings() {
     if (document.getElementById('cvat-shortcut-settings')) return;
     const overlay = document.createElement('div');
@@ -494,7 +1233,7 @@
     function render() {
       table.replaceChildren();
       const maskTitle = document.createElement('h3'); maskTitle.textContent = 'Edit mask / DPM'; maskTitle.style.cssText = 'font-size:16px;margin:18px 0 8px'; table.appendChild(maskTitle);
-      const note = document.createElement('p'); note.textContent = 'Các phím mask dùng khi thanh mask mở. Draw rectangle dùng trong màn hình annotation. Gán bằng bàn phím hoặc chuột; xóa bằng Backspace/Delete.'; note.className = 'shortcut-help'; table.appendChild(note);
+      const note = document.createElement('p'); note.textContent = 'Các phím mask dùng khi thanh mask mở. Draw rectangle dùng trong màn hình annotation. Gán bằng bàn phím hoặc chuột; xóa bằng Backspace/Delete. Chế độ chống tràn: Alt+M hoặc nút trên thanh công cụ ngang.'; note.className = 'shortcut-help'; table.appendChild(note);
       for (const [id, label] of maskActions) {
         const line = document.createElement('div'); line.className = 'shortcut-row'; line.style.gridTemplateColumns = '1fr 160px';
         const text = document.createElement('span'); text.textContent = label;
@@ -524,6 +1263,11 @@
     function button(text, action, className = '') { const b = document.createElement('button'); b.type = 'button'; b.textContent = text; b.className = className; b.onclick = action; footer.appendChild(b); }
     button('Thêm dòng', () => { rows.push({ shortcut:'', type:'name', value:'' }); render(); });
     button('Mặc định', () => { rows = defaults.map(x => ({ ...x })); maskDraft = { ...maskDefaults }; message.textContent = ''; render(); });
+    button('Quy tắc chống tràn', () => {
+      const anchor = document.getElementById('cvat-antispill-mode-button') || box;
+      overlay.remove();
+      toggleAntispillPopover(anchor);
+    });
     button('Đóng', () => overlay.remove());
     button('Lưu thay đổi', () => {
       const maskKeys = maskActions.map(([id]) => maskDraft[id]).filter(Boolean);
@@ -542,9 +1286,33 @@
     overlay.addEventListener('click', e => { if (e.target === overlay) overlay.remove(); });
     document.body.appendChild(overlay); render();
   }
+
   function installSettingsButton() {
     const fullscreen = document.querySelector('.cvat-annotation-header-fullscreen-button');
     if (!fullscreen || !fullscreen.parentElement) return;
+
+    // Nút chuyển chế độ Chống tràn / Ghi đè / Tắt ngay trên thanh công cụ ngang CVAT
+    let modeButton = document.getElementById('cvat-antispill-mode-button');
+    if (!modeButton) {
+      modeButton = document.createElement('button');
+      modeButton.id = 'cvat-antispill-mode-button';
+      modeButton.type = 'button';
+      modeButton.className = 'ant-btn ant-btn-link cvat-annotation-header-button';
+      const icon = document.createElement('span');
+      icon.setAttribute('data-role', 'icon');
+      icon.style.cssText = 'font-size:18px;line-height:22px';
+      const label = document.createElement('span');
+      label.setAttribute('data-role', 'label');
+      label.style.cssText = 'font-weight:600';
+      modeButton.append(icon, label);
+      modeButton.onclick = cycleAntispillMode;
+      modeButton.oncontextmenu = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        toggleAntispillPopover(modeButton);
+      };
+    }
+
     let button = document.getElementById('cvat-shortcut-settings-button');
     if (!button) {
       button = document.createElement('button');
@@ -560,13 +1328,37 @@
       button.append(icon, label);
       button.onclick = openSettings;
     }
+
     if (button.parentElement !== fullscreen.parentElement || button.nextElementSibling !== fullscreen) {
       fullscreen.before(button);
     }
+    if (modeButton.parentElement !== fullscreen.parentElement || modeButton.nextElementSibling !== button) {
+      button.before(modeButton);
+    }
+    updateAntispillHeaderButton();
   }
+
   function observeSettingsButton() {
     installSettingsButton();
-    new MutationObserver(installSettingsButton).observe(document.body, { childList: true, subtree: true });
+    const { taskId, jobId } = parseCvatRouteIds();
+    if (jobId) {
+      cachedJobId = jobId;
+      cachedTaskId = taskId;
+      void ensureAntispillData(jobId, taskId);
+    }
+    new MutationObserver(() => {
+      installSettingsButton();
+      const ids = parseCvatRouteIds();
+      if (ids.jobId && ids.jobId !== cachedJobId) {
+        cachedJobId = ids.jobId;
+        cachedTaskId = ids.taskId;
+        void ensureAntispillData(ids.jobId, ids.taskId);
+      }
+      if (!ids.jobId && antispillPopoverEl) {
+        antispillPopoverEl.remove();
+        antispillPopoverEl = null;
+      }
+    }).observe(document.body, { childList: true, subtree: true });
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', observeSettingsButton, { once:true });
   else observeSettingsButton();
@@ -625,7 +1417,6 @@
     } catch (error) {
       console.error('[CVAT] Lỗi chuyển Circle/Square:', error);
     } finally {
-      // Không gửi Escape vì phím đó có thể hủy phiên Edit mask.
       if (input.isConnected) input.blur();
       if (previousFocus?.isConnected && previousFocus !== document.body) {
         previousFocus.focus({ preventScroll: true });
@@ -667,7 +1458,6 @@
     event.stopImmediatePropagation();
     if (!event.repeat) {
       const keyCode = useNativeTab ? 9 : 76;
-      // Gửi tới bộ xử lý phím của CVAT, bỏ qua nút đang có focus.
       document.dispatchEvent(new KeyboardEvent('keydown', {
         key: useNativeTab ? 'Tab' : 'l',
         code: useNativeTab ? 'Tab' : 'KeyL',
@@ -723,17 +1513,14 @@
     }
     const labelNumber = mapping.value;
 
-    // Chuột không sinh phím Ctrl+số, nên chuyển thành sự kiện bàn phím cho CVAT.
     if (event.type === 'pointerdown') {
       event.preventDefault(); event.stopImmediatePropagation();
       const keyCode = 48 + Number(mapping.value);
       event.target.dispatchEvent(new KeyboardEvent('keydown', { key: mapping.value, code: `Digit${mapping.value}`, keyCode, which: keyCode, ctrlKey: true, bubbles: true, cancelable: true }));
       return;
     }
-    // Chặn keypress chữ gốc; vẫn cho CVAT nhận Ctrl+số qua propagation.
     if (event.type === 'keydown') event.preventDefault();
 
-    // Giữ cách chuyển phím đang dùng cho 10 nhãn đầu.
     const keyCode = 48 + Number(labelNumber);
 
     const changes = {
