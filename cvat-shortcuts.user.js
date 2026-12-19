@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.1.9
+// @version      2.2.0
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -268,7 +268,7 @@
     return { left, top, right, bottom, width, height, data };
   }
 
-  function processLiveObjectStates(targetState, allStates, mode) {
+  function processLiveObjectStates(targetState, allStates, mode, options = {}) {
     const target = decodeMaskFromPoints(targetState.points);
     if (!target) return { clippedPixels: 0, newPoints: null, cuts: [], skipped: [] };
     const targetLabel = targetState.label?.name || '';
@@ -282,11 +282,8 @@
       if (otherState.shapeType !== 'mask' || otherState.outside || otherState.hidden) continue;
       if (mode === 'cut_others' && otherState.lock) continue;
       const otherLabel = otherState.label?.name || '';
-      if (!isMaskOverlapAllowed(targetLabel, otherLabel) && !isPersonVehiclePair(targetLabel, otherLabel)) {
-        // proceed
-      } else if (isMaskOverlapAllowed(targetLabel, otherLabel) && !isPersonVehiclePair(targetLabel, otherLabel)) {
-        continue;
-      }
+      const allowed = isMaskOverlapAllowed(targetLabel, otherLabel, Boolean(options.forceSameLabel));
+      if (allowed && !isPersonVehiclePair(targetLabel, otherLabel)) continue;
 
       const other = decodeMaskFromPoints(otherState.points);
       if (!other || !maskBboxIntersects(target, other)) continue;
@@ -573,10 +570,10 @@
     return (overlapPx / personPx) >= PERSON_IN_VEHICLE_MIN_RATIO;
   }
 
-  function isMaskOverlapAllowed(labelA, labelB) {
+  function isMaskOverlapAllowed(labelA, labelB, forceSameLabel = false) {
     const a = String(labelA || '').trim().toLowerCase();
     const b = String(labelB || '').trim().toLowerCase();
-    if (a === b && !antispillSettings.applySameLabel) return true;
+    if (a === b && !forceSameLabel && !antispillSettings.applySameLabel) return true;
     return antispillSettings.allowedPairs.includes(normalizeLabelPair(a, b));
   }
 
@@ -989,9 +986,10 @@
         const pa = getMaskKeepPriority(a.label?.name);
         const pb = getMaskKeepPriority(b.label?.name);
         if (pa !== pb) return pa - pb;
-        const da = decodeMaskFromPoints(a.points);
-        const db = decodeMaskFromPoints(b.points);
-        return ((da ? da.width * da.height : 0) - (db ? db.width * db.height : 0));
+        const sa = a.serverID != null ? 0 : 1;
+        const sb = b.serverID != null ? 0 : 1;
+        if (sa !== sb) return sa - sb;
+        return Number(a.clientID || 0) - Number(b.clientID || 0);
       });
       const updatedMap = new Map();
       const originalsMap = new Map();
@@ -1000,7 +998,7 @@
       for (let i = 0; i < sorted.length; i++) {
         const small = sorted[i];
         const others = sorted.slice(i + 1);
-        const res = processLiveObjectStates(small, others, 'cut_others');
+        const res = processLiveObjectStates(small, others, 'cut_others', { forceSameLabel: true });
         for (const c of res.cuts) {
           if (!originalsMap.has(c.state.clientID)) {
             originalsMap.set(c.state.clientID, {
