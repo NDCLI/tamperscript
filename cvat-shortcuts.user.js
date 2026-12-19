@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.2.0
+// @version      2.2.1
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -457,6 +457,18 @@
     if (!(event.target instanceof Element)) return;
     const finishBtn = event.target.closest('.cvat-brush-tools-finish');
     if (!finishBtn) return;
+    const store = findCvatReduxStore();
+    if (!store) return;
+    const beforeSnap = snapshotMaskStates(store.getState()?.annotation?.annotations?.states || []);
+    void applyRealtimeAfterMaskFinish(beforeSnap);
+  }, true);
+
+  window.addEventListener('keydown', (event) => {
+    if (antispillSettings.mode === 'off' || event.repeat) return;
+    if (isEditing(event.target)) return;
+    if (event.code !== 'KeyN' && event.key?.toLowerCase() !== 'n') return;
+    const toolbox = [...document.querySelectorAll('.cvat-brush-tools-toolbox')].find(isVisible);
+    if (!toolbox) return;
     const store = findCvatReduxStore();
     if (!store) return;
     const beforeSnap = snapshotMaskStates(store.getState()?.annotation?.annotations?.states || []);
