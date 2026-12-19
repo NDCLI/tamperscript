@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Chống tràn
 // @namespace    cvat-internal-shortcuts
-// @version      2.0.1
+// @version      2.0.2
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Chống tràn/Ghi đè mask (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -112,8 +112,36 @@
 
   function parseCvatRouteIds() {
     const m = location.pathname.match(/\/tasks\/(\d+)\/jobs\/(\d+)/);
-    if (!m) return { taskId: null, jobId: null };
-    return { taskId: Number(m[1]), jobId: Number(m[2]) };
+    if (m) return { taskId: Number(m[1]), jobId: Number(m[2]) };
+    const jm = location.pathname.match(/\/jobs\/(\d+)/);
+    if (jm) return { taskId: cachedTaskId, jobId: Number(jm[1]) };
+    return { taskId: null, jobId: null };
+  }
+
+  function matchAnnotationsPatchUrl(url) {
+    const s = String(url || '');
+    const jobMatch = s.match(/\/api\/jobs\/(\d+)\/annotations(?:\?|$)/);
+    if (!jobMatch) return null;
+    const actionMatch = s.match(/[?&]action=(create|update)\b/);
+    if (!actionMatch) return null;
+    return { jobId: Number(jobMatch[1]), action: actionMatch[1] };
+  }
+
+  function matchAnnotationsGetUrl(url) {
+    const s = String(url || '');
+    const m = s.match(/\/api\/jobs\/(\d+)\/annotations(?:\?|$)/);
+    return m ? Number(m[1]) : null;
+  }
+
+  function extractJsonPayloadFromXhr(xhr) {
+    try {
+      if (xhr.responseType === 'json') return xhr.response;
+      if (xhr.responseType === '' || xhr.responseType === 'text') {
+        const text = typeof xhr.responseText === 'string' ? xhr.responseText : '';
+        return text ? JSON.parse(text) : null;
+      }
+    } catch { /* ignore */ }
+    return null;
   }
 
   function getCookieValue(name) {
@@ -364,21 +392,31 @@
 
   const origNativeFetch = window.fetch.bind(window);
 
-  async function ensureAntispillData(jobId, taskId) {
+  async function ensureAntispillData(jobId, taskId, force = false) {
     if (isFetchingAntispillData) return;
-    const needLabels = cachedLabelNameById.size === 0 && Boolean(taskId);
-    const needShapes = shapesLoadedForJob !== jobId && Boolean(jobId);
-    if (!needLabels && !needShapes) return;
     isFetchingAntispillData = true;
     try {
       const headers = { Accept: 'application/vnd.cvat+json, application/json' };
-      if (needLabels) {
+      let resolvedTaskId = taskId;
+      if (!resolvedTaskId && jobId) {
         try {
-          const res = await origNativeFetch(`/api/labels?task_id=${taskId}&page_size=1000`, { credentials: 'same-origin', headers });
+          const jr = await origNativeFetch(`/api/jobs/${jobId}`, { credentials: 'same-origin', headers });
+          if (jr.ok) {
+            const jdata = await jr.json();
+            if (Number.isInteger(jdata?.task_id)) {
+              resolvedTaskId = jdata.task_id;
+              cachedTaskId = resolvedTaskId;
+            }
+          }
+        } catch { /* ignore */ }
+      }
+      if ((force || cachedLabelNameById.size === 0) && resolvedTaskId) {
+        try {
+          const res = await origNativeFetch(`/api/labels?task_id=${resolvedTaskId}&page_size=1000`, { credentials: 'same-origin', headers });
           if (res.ok) ingestCvatLabels(await res.json());
         } catch { /* ignore */ }
       }
-      if (needShapes) {
+      if ((force || shapesLoadedForJob !== jobId) && jobId) {
         try {
           const res = await origNativeFetch(`/api/jobs/${jobId}/annotations`, { credentials: 'same-origin', headers });
           if (res.ok) ingestCvatAnnotations(jobId, await res.json());
@@ -422,6 +460,16 @@
       return { modified: false, bodyObj };
     }
     const mode = antispillSettings.mode;
+    const hasMaskInBatch = bodyObj.shapes.some(isCvatMaskShape);
+    if (!hasMaskInBatch) return { modified: false, bodyObj };
+
+    if (cachedJobShapes.size === 0) {
+      console.warn('[CVAT Anti-Spill] Chưa có cache shapes của Job #' + jobId + '; đang tải nền để lần sau xử lý.');
+      showAntispillToast('⚠ Chưa tải được danh sách mask của Job — mở Quy tắc chống tràn → bấm "Khử đè frame này" để đồng bộ.', 'warn', 4500);
+      void ensureAntispillData(jobId, cachedTaskId);
+      return { modified: false, bodyObj };
+    }
+
     const allOtherShapes = [...cachedJobShapes.values()];
     let totalClipped = 0;
     let bodyModified = false;
@@ -431,6 +479,7 @@
     for (let i = 0; i < bodyObj.shapes.length; i++) {
       const shape = bodyObj.shapes[i];
       if (!isCvatMaskShape(shape)) continue;
+      // Compare against both server-cached masks and earlier masks in the same save batch
       const result = processCvatMaskOverlap(shape, allOtherShapes, mode);
       if (mode === 'clip_new' && result.targetModified && result.newPoints) {
         bodyObj.shapes[i] = { ...shape, points: result.newPoints };
@@ -440,10 +489,13 @@
         if (result.cuts.length > 0) pendingCuts.push(...result.cuts);
         if (result.skipped.length > 0) totalSkipped.push(...result.skipped);
       }
+      allOtherShapes.push(bodyObj.shapes[i]);
     }
 
+    console.info('[CVAT Anti-Spill]', { jobId, mode, cachedShapes: cachedJobShapes.size, labels: cachedLabelNameById.size, totalClipped, cuts: pendingCuts.length, skipped: totalSkipped.length });
+
     if (totalClipped > 0) {
-      showAntispillToast(`🛡 Đã chống tràn ${totalClipped.toLocaleString()} px (giữ nguyên mask cũ).`, 'success');
+      showAntispillToast(`🛡 Đã chống tràn ${totalClipped.toLocaleString()} px (giữ nguyên mask cũ). Nhấn F5 để xem biên mới.`, 'success', 4500);
     }
     if (pendingCuts.length > 0) {
       const dedup = new Map();
@@ -540,24 +592,24 @@
   window.fetch = async function (input, init) {
     const url = typeof input === 'string' ? input : (input?.url || '');
     const method = (init?.method || input?.method || 'GET').toUpperCase();
-    const patchMatch = !isProcessingInternalPatch && method === 'PATCH' && url.match(/\/api\/jobs\/(\d+)\/annotations\?action=(create|update)/);
-    if (patchMatch && typeof init?.body === 'string') {
+    const patchInfo = !isProcessingInternalPatch && method === 'PATCH' ? matchAnnotationsPatchUrl(url) : null;
+    if (patchInfo && typeof init?.body === 'string') {
       try {
         const bodyObj = JSON.parse(init.body);
-        const { modified, bodyObj: nextBody } = transformOutgoingCvatAnnotations(Number(patchMatch[1]), bodyObj);
+        const { modified, bodyObj: nextBody } = transformOutgoingCvatAnnotations(patchInfo.jobId, bodyObj);
         if (modified) init = { ...init, body: JSON.stringify(nextBody) };
       } catch { /* pass through */ }
     }
     const res = await origNativeFetch(input, init);
     try {
       if (res.ok && method === 'GET') {
-        if (/\/api\/labels/.test(url)) {
+        if (/\/api\/labels(?:\?|$)/.test(url)) {
           res.clone().json().then(ingestCvatLabels).catch(() => {});
         } else if (/\/api\/tasks\/(\d+)(?:\?|$)/.test(url)) {
           res.clone().json().then((d) => { if (d?.labels) ingestCvatLabels(d.labels); }).catch(() => {});
         } else {
-          const annMatch = url.match(/\/api\/jobs\/(\d+)\/annotations(?:\?|$)/);
-          if (annMatch) res.clone().json().then((d) => ingestCvatAnnotations(Number(annMatch[1]), d)).catch(() => {});
+          const getJobId = matchAnnotationsGetUrl(url);
+          if (getJobId) res.clone().json().then((d) => ingestCvatAnnotations(getJobId, d)).catch(() => {});
         }
       } else if (res.ok && method === 'PATCH' && /\/api\/jobs\/(\d+)\/annotations/.test(url)) {
         res.clone().json().then((d) => {
@@ -582,40 +634,35 @@
     const url = this.__cvatAsUrl || '';
     let nextBody = body;
     if (!isProcessingInternalPatch && method === 'PATCH' && typeof body === 'string') {
-      const patchMatch = url.match(/\/api\/jobs\/(\d+)\/annotations\?action=(create|update)/);
-      if (patchMatch) {
+      const patchInfo = matchAnnotationsPatchUrl(url);
+      if (patchInfo) {
         try {
           const bodyObj = JSON.parse(body);
-          const result = transformOutgoingCvatAnnotations(Number(patchMatch[1]), bodyObj);
+          const result = transformOutgoingCvatAnnotations(patchInfo.jobId, bodyObj);
           if (result.modified) nextBody = JSON.stringify(result.bodyObj);
         } catch { /* pass through */ }
       }
     }
     this.addEventListener('load', function () {
       if (this.status < 200 || this.status >= 300) return;
-      const isLabels = method === 'GET' && /\/api\/labels/.test(url);
+      const isLabels = method === 'GET' && /\/api\/labels(?:\?|$)/.test(url);
       const isTask = method === 'GET' && /\/api\/tasks\/(\d+)(?:\?|$)/.test(url);
-      const annMatch = method === 'GET' ? url.match(/\/api\/jobs\/(\d+)\/annotations(?:\?|$)/) : null;
+      const getJobId = method === 'GET' ? matchAnnotationsGetUrl(url) : null;
       const isAnnPatch = method === 'PATCH' && /\/api\/jobs\/(\d+)\/annotations/.test(url);
-      if (!isLabels && !isTask && !annMatch && !isAnnPatch) return;
-      const text = typeof this.responseText === 'string' ? this.responseText : '';
-      if (!text) return;
+      if (!isLabels && !isTask && !getJobId && !isAnnPatch) return;
+      const xhrRef = this;
       // Defer JSON parsing so CVAT's own job load/render is never blocked.
       setTimeout(() => {
-        try {
-          if (isLabels) ingestCvatLabels(JSON.parse(text));
-          else if (isTask) {
-            const d = JSON.parse(text);
-            if (d?.labels) ingestCvatLabels(d.labels);
-          } else if (annMatch) {
-            ingestCvatAnnotations(Number(annMatch[1]), JSON.parse(text));
-          } else if (isAnnPatch) {
-            const d = JSON.parse(text);
-            if (Array.isArray(d?.shapes)) {
-              for (const s of d.shapes) if (Number.isInteger(s.id)) cachedJobShapes.set(s.id, s);
-            }
-          }
-        } catch { /* ignore */ }
+        const d = extractJsonPayloadFromXhr(xhrRef);
+        if (!d) return;
+        if (isLabels) ingestCvatLabels(d);
+        else if (isTask) {
+          if (d.labels) ingestCvatLabels(d.labels);
+        } else if (getJobId) {
+          ingestCvatAnnotations(getJobId, d);
+        } else if (isAnnPatch && Array.isArray(d.shapes)) {
+          for (const s of d.shapes) if (Number.isInteger(s.id)) cachedJobShapes.set(s.id, s);
+        }
       }, 0);
     });
     return origXhrSend.call(this, nextBody);
@@ -776,8 +823,28 @@
 
       const hint = document.createElement('div');
       hint.style.cssText = 'font-size:10.5px;color:#94a3b8;line-height:1.35;';
-      hint.textContent = 'Tự xử lý khi Save (Ctrl+S) trên CVAT · Alt+M đổi chế độ nhanh.';
+      const ids = parseCvatRouteIds();
+      const frame = getActiveFrameNumber();
+      hint.textContent = `Cache: Job #${ids.jobId ?? '?'} · Frame ${frame ?? '?'} · ${cachedJobShapes.size} shape · ${cachedLabelNameById.size} nhãn. Tự xử lý khi Save (Ctrl+S) · Alt+M đổi chế độ.`;
       pop.appendChild(hint);
+
+      const syncRow = document.createElement('div');
+      syncRow.style.cssText = 'display:flex;gap:6px;';
+      const reloadBtn = document.createElement('button');
+      reloadBtn.type = 'button';
+      reloadBtn.textContent = 'Tải lại cache Job';
+      reloadBtn.style.cssText = 'flex:1;padding:4px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#93c5fd;font-size:11px;cursor:pointer;';
+      reloadBtn.onclick = async () => {
+        const route = parseCvatRouteIds();
+        if (!route.jobId) return;
+        reloadBtn.textContent = 'Đang tải…';
+        reloadBtn.disabled = true;
+        await ensureAntispillData(route.jobId, route.taskId, true);
+        renderContent();
+        showAntispillToast(`Đã tải cache: ${cachedJobShapes.size} shape, ${cachedLabelNameById.size} nhãn.`, 'success', 2600);
+      };
+      syncRow.appendChild(reloadBtn);
+      pop.appendChild(syncRow);
     };
 
     renderContent();
