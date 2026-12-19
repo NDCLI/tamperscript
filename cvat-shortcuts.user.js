@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Chống tràn
+// @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.1.0
-// @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Chống tràn/Ghi đè mask REALTIME (không cần F5, Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
+// @version      2.1.1
+// @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
 // @match        https://app.cvat.ai/*
@@ -43,7 +43,7 @@
   const ANTISPILL_MAX_MASK_PIXELS = 40_000_000;
   const ANTISPILL_MODE_ORDER = ['clip_new', 'cut_others', 'off'];
   const ANTISPILL_MODE_META = {
-    clip_new: { icon: '🛡', label: 'Chống tràn', short: 'Chống tràn', color: '#10b981' },
+    clip_new: { icon: '🛡', label: 'Tách biên', short: 'Tách biên', color: '#10b981' },
     cut_others: { icon: '✂', label: 'Ghi đè', short: 'Ghi đè', color: '#f59e0b' },
     off: { icon: '○', label: 'Tắt', short: 'Tắt', color: '#94a3b8' },
   };
@@ -390,7 +390,7 @@
         const result = processLiveObjectStates(targetState, allStates, mode);
         if (mode === 'clip_new' && result.targetModified) {
           if (!result.newPoints) {
-            showAntispillToast(`🛡 Toàn bộ nét "${targetState.label?.name}" trùng với mask khác (${result.clippedPixels.toLocaleString()} px).`, 'warn', 3500);
+            showAntispillToast(`🛡 Trùng hoàn toàn (${result.clippedPixels.toLocaleString()} px)`, 'warn', 2600);
             continue;
           }
           undoItems.push({
@@ -427,12 +427,12 @@
         }
         await refreshCvatCanvasFromStore(store);
         if (totalClipped > 0) {
-          showAntispillToast(`🛡 Đã chống tràn ${totalClipped.toLocaleString()} px ngay trên canvas!`, 'success', 2800);
+          showAntispillToast(`🛡 Tách biên: ${totalClipped.toLocaleString()} px`, 'success', 2400);
         } else if (cutCount > 0) {
-          showAntispillToast(`✂ Đã cắt ${totalCut.toLocaleString()} px khỏi ${cutCount} mask khác${skippedCount ? ` (bỏ qua ${skippedCount} mask vượt ngưỡng)` : ''} — live!`, 'warn', 3800);
+          showAntispillToast(`✂ Cắt đè: ${totalCut.toLocaleString()} px (${cutCount} mask)`, 'warn', 2800);
         }
       } else if (skippedCount > 0) {
-        showAntispillToast(`⚠ Bỏ qua cắt ${skippedCount} mask vì vượt ngưỡng bảo vệ ${antispillSettings.maxCutPercent}%.`, 'warn', 3200);
+        showAntispillToast(`⚠ Bỏ qua ${skippedCount} mask (vượt ${antispillSettings.maxCutPercent}%)`, 'warn', 2600);
       }
     } catch (err) {
       console.warn('[CVAT Anti-Spill] Lỗi xử lý realtime:', err);
@@ -815,8 +815,8 @@
     if (!hasMaskInBatch) return { modified: false, bodyObj };
 
     if (cachedJobShapes.size === 0) {
-      console.warn('[CVAT Anti-Spill] Chưa có cache shapes của Job #' + jobId + '; đang tải nền để lần sau xử lý.');
-      showAntispillToast('⚠ Chưa tải được danh sách mask của Job — mở Quy tắc chống tràn → bấm "Khử đè frame này" để đồng bộ.', 'warn', 4500);
+      console.warn('[CVAT Mask] Chưa có cache shapes của Job #' + jobId + '; đang tải nền.');
+      showAntispillToast('⚠ Đang tải cache mask…', 'warn', 2600);
       void ensureAntispillData(jobId, cachedTaskId);
       return { modified: false, bodyObj };
     }
@@ -846,7 +846,7 @@
     console.info('[CVAT Anti-Spill]', { jobId, mode, cachedShapes: cachedJobShapes.size, labels: cachedLabelNameById.size, totalClipped, cuts: pendingCuts.length, skipped: totalSkipped.length });
 
     if (totalClipped > 0) {
-      showAntispillToast(`🛡 Đã chống tràn ${totalClipped.toLocaleString()} px (giữ nguyên mask cũ). Nhấn F5 để xem biên mới.`, 'success', 4500);
+      showAntispillToast(`🛡 Tách biên: ${totalClipped.toLocaleString()} px`, 'success', 2600);
     }
     if (pendingCuts.length > 0) {
       const dedup = new Map();
@@ -858,16 +858,16 @@
           await patchCvatJobShapes(jobId, uniqueCuts.map((c) => c.updated), 'update');
           const totalPx = uniqueCuts.reduce((s, c) => s + c.removedPixels, 0);
           showAntispillToast(
-            `✂ Đã cắt ${totalPx.toLocaleString()} px khỏi ${uniqueCuts.length} mask khác${totalSkipped.length ? ` (bỏ qua ${totalSkipped.length} mask vượt ngưỡng)` : ''}. Nhấn F5 để làm mới biên.`,
+            `✂ Cắt đè: ${totalPx.toLocaleString()} px (${uniqueCuts.length} mask) · F5 để làm mới`,
             'warn',
-            5500,
+            3500,
           );
         } catch (err) {
-          showAntispillToast(`Lỗi khi cắt mask khác: ${err.message}`, 'warn');
+          showAntispillToast(`Lỗi cắt mask: ${err.message}`, 'warn');
         }
       }, 150);
     } else if (totalSkipped.length > 0) {
-      showAntispillToast(`⚠ Bỏ qua cắt ${totalSkipped.length} mask khác vì vượt ngưỡng ${antispillSettings.maxCutPercent}% hoặc sẽ xóa trắng.`, 'warn');
+      showAntispillToast(`⚠ Bỏ qua ${totalSkipped.length} mask (vượt ${antispillSettings.maxCutPercent}%)`, 'warn');
     }
 
     return { modified: bodyModified, bodyObj };
@@ -923,7 +923,7 @@
           await st.save();
         }
         await refreshCvatCanvasFromStore(store);
-        showAntispillToast(`✅ Đã khử ${totalRemoved.toLocaleString()} px trùng trên ${updatedMap.size} mask (LIVE — không cần F5)!`, 'success', 4200);
+        showAntispillToast(`✓ Khử trùng: ${totalRemoved.toLocaleString()} px (${updatedMap.size} mask)`, 'success', 2600);
         return;
       } catch (err) {
         console.warn('[CVAT Anti-Spill] Live clean failed, fallback to API:', err);
@@ -975,7 +975,7 @@
     try {
       lastCutUndo = { kind: 'api', jobId, shapes: [...originals.values()] };
       await patchCvatJobShapes(jobId, [...updates.values()], 'update');
-      showAntispillToast(`✅ Đã khử ${totalRemoved.toLocaleString()} px trùng trên ${updates.size} mask (Frame ${frameNum}). Nhấn F5 để vẽ lại.`, 'success', 6000);
+      showAntispillToast(`✓ Khử trùng: ${totalRemoved.toLocaleString()} px (${updates.size} mask) · F5 để vẽ lại`, 'success', 3500);
     } catch (err) {
       showAntispillToast(`Lỗi lưu khử đè: ${err.message}`, 'warn');
     }
@@ -1002,7 +1002,7 @@
           }
           lastCutUndo = null;
           await refreshCvatCanvasFromStore(store);
-          showAntispillToast(`↩ Đã hoàn tác ${restored} mask ngay trên canvas!`, 'success', 3200);
+          showAntispillToast(`↩ Đã hoàn tác ${restored} mask`, 'success', 2400);
           return;
         } catch (err) {
           showAntispillToast(`Lỗi hoàn tác live: ${err.message}`, 'warn');
@@ -1018,7 +1018,7 @@
       await patchCvatJobShapes(lastCutUndo.jobId, lastCutUndo.shapes, 'update');
       const count = lastCutUndo.shapes.length;
       lastCutUndo = null;
-      showAntispillToast(`↩ Đã hoàn tác ${count} mask về trước khi cắt. Nhấn F5 để làm mới.`, 'success', 5000);
+      showAntispillToast(`↩ Đã hoàn tác ${count} mask · F5 để làm mới`, 'success', 3200);
     } catch (err) {
       showAntispillToast(`Lỗi hoàn tác: ${err.message}`, 'warn');
     }
@@ -1121,7 +1121,7 @@
       if (label.textContent !== meta.short) label.textContent = meta.short;
       label.style.color = meta.color;
     }
-    btn.title = `Chế độ chống đè mask: ${meta.label} — Click trái để đổi (Chống tràn → Ghi đè → Tắt) · Alt+M · Chuột phải để mở quy tắc`;
+    btn.title = `Tách mask: ${meta.label} — Click đổi (Tách biên → Ghi đè → Tắt) · Alt+M · Chuột phải: Quy tắc`;
   }
 
   function cycleAntispillMode() {
@@ -1129,7 +1129,7 @@
     const nextMode = ANTISPILL_MODE_ORDER[nextIdx];
     saveAntispillSettings({ ...antispillSettings, mode: nextMode });
     const meta = ANTISPILL_MODE_META[nextMode];
-    showAntispillToast(`Chế độ mask: ${meta.icon} ${meta.label}`, nextMode === 'clip_new' ? 'success' : nextMode === 'cut_others' ? 'warn' : 'info', 2000);
+    showAntispillToast(`${meta.icon} ${meta.label}`, nextMode === 'clip_new' ? 'success' : nextMode === 'cut_others' ? 'warn' : 'info', 1800);
   }
 
   function toggleAntispillPopover(anchorEl) {
@@ -1148,7 +1148,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Quy tắc chống tràn Mask';
+      title.textContent = 'Quy tắc tách mask';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -1231,7 +1231,7 @@
       sameChk.checked = antispillSettings.applySameLabel;
       sameChk.onchange = () => saveAntispillSettings({ ...antispillSettings, applySameLabel: sameChk.checked });
       const sameTxt = document.createElement('span');
-      sameTxt.textContent = 'Áp dụng chống đè cả mask cùng nhãn';
+      sameTxt.textContent = 'Tách cả mask cùng nhãn';
       sameLbl.append(sameChk, sameTxt);
       pop.appendChild(sameLbl);
 
@@ -1759,7 +1759,7 @@
     function render() {
       table.replaceChildren();
       const maskTitle = document.createElement('h3'); maskTitle.textContent = 'Edit mask / DPM'; maskTitle.style.cssText = 'font-size:16px;margin:18px 0 8px'; table.appendChild(maskTitle);
-      const note = document.createElement('p'); note.textContent = 'Các phím mask dùng khi thanh mask mở. Draw rectangle dùng trong màn hình annotation. Gán bằng bàn phím hoặc chuột; xóa bằng Backspace/Delete. Chế độ chống tràn: Alt+M hoặc nút trên thanh công cụ ngang.'; note.className = 'shortcut-help'; table.appendChild(note);
+      const note = document.createElement('p'); note.textContent = 'Các phím mask dùng khi thanh mask mở. Draw rectangle dùng trong màn hình annotation. Gán bằng bàn phím hoặc chuột; xóa bằng Backspace/Delete. Chế độ tách mask: Alt+M hoặc nút trên thanh công cụ ngang.'; note.className = 'shortcut-help'; table.appendChild(note);
       for (const [id, label] of maskActions) {
         const line = document.createElement('div'); line.className = 'shortcut-row'; line.style.gridTemplateColumns = '1fr 160px';
         const text = document.createElement('span'); text.textContent = label;
@@ -1789,7 +1789,7 @@
     function button(text, action, className = '') { const b = document.createElement('button'); b.type = 'button'; b.textContent = text; b.className = className; b.onclick = action; footer.appendChild(b); }
     button('Thêm dòng', () => { rows.push({ shortcut:'', type:'name', value:'' }); render(); });
     button('Mặc định', () => { rows = defaults.map(x => ({ ...x })); maskDraft = { ...maskDefaults }; message.textContent = ''; render(); });
-    button('Quy tắc chống tràn', () => {
+    button('Quy tắc tách mask', () => {
       const anchor = document.getElementById('cvat-antispill-mode-button') || box;
       overlay.remove();
       toggleAntispillPopover(anchor);
