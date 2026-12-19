@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Chống tràn
 // @namespace    cvat-internal-shortcuts
-// @version      2.0.0
+// @version      2.0.1
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Chống tràn/Ghi đè mask (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -100,6 +100,7 @@
   let shapesLoadedForJob = null;
   let isProcessingInternalPatch = false;
   let antispillPopoverEl = null;
+  let isFetchingAntispillData = false;
 
   function saveAntispillSettings(next) {
     antispillSettings = next;
@@ -364,18 +365,27 @@
   const origNativeFetch = window.fetch.bind(window);
 
   async function ensureAntispillData(jobId, taskId) {
-    const headers = { Accept: 'application/vnd.cvat+json, application/json' };
-    if (cachedLabelNameById.size === 0 && taskId) {
-      try {
-        const res = await origNativeFetch(`/api/labels?task_id=${taskId}&page_size=1000`, { credentials: 'same-origin', headers });
-        if (res.ok) ingestCvatLabels(await res.json());
-      } catch { /* ignore */ }
-    }
-    if (shapesLoadedForJob !== jobId && jobId) {
-      try {
-        const res = await origNativeFetch(`/api/jobs/${jobId}/annotations`, { credentials: 'same-origin', headers });
-        if (res.ok) ingestCvatAnnotations(jobId, await res.json());
-      } catch { /* ignore */ }
+    if (isFetchingAntispillData) return;
+    const needLabels = cachedLabelNameById.size === 0 && Boolean(taskId);
+    const needShapes = shapesLoadedForJob !== jobId && Boolean(jobId);
+    if (!needLabels && !needShapes) return;
+    isFetchingAntispillData = true;
+    try {
+      const headers = { Accept: 'application/vnd.cvat+json, application/json' };
+      if (needLabels) {
+        try {
+          const res = await origNativeFetch(`/api/labels?task_id=${taskId}&page_size=1000`, { credentials: 'same-origin', headers });
+          if (res.ok) ingestCvatLabels(await res.json());
+        } catch { /* ignore */ }
+      }
+      if (needShapes) {
+        try {
+          const res = await origNativeFetch(`/api/jobs/${jobId}/annotations`, { credentials: 'same-origin', headers });
+          if (res.ok) ingestCvatAnnotations(jobId, await res.json());
+        } catch { /* ignore */ }
+      }
+    } finally {
+      isFetchingAntispillData = false;
     }
   }
 
@@ -582,26 +592,31 @@
       }
     }
     this.addEventListener('load', function () {
-      try {
-        if (this.status < 200 || this.status >= 300) return;
-        const text = typeof this.responseText === 'string' ? this.responseText : '';
-        if (!text) return;
-        if (method === 'GET') {
-          if (/\/api\/labels/.test(url)) ingestCvatLabels(JSON.parse(text));
-          else if (/\/api\/tasks\/(\d+)(?:\?|$)/.test(url)) {
+      if (this.status < 200 || this.status >= 300) return;
+      const isLabels = method === 'GET' && /\/api\/labels/.test(url);
+      const isTask = method === 'GET' && /\/api\/tasks\/(\d+)(?:\?|$)/.test(url);
+      const annMatch = method === 'GET' ? url.match(/\/api\/jobs\/(\d+)\/annotations(?:\?|$)/) : null;
+      const isAnnPatch = method === 'PATCH' && /\/api\/jobs\/(\d+)\/annotations/.test(url);
+      if (!isLabels && !isTask && !annMatch && !isAnnPatch) return;
+      const text = typeof this.responseText === 'string' ? this.responseText : '';
+      if (!text) return;
+      // Defer JSON parsing so CVAT's own job load/render is never blocked.
+      setTimeout(() => {
+        try {
+          if (isLabels) ingestCvatLabels(JSON.parse(text));
+          else if (isTask) {
             const d = JSON.parse(text);
             if (d?.labels) ingestCvatLabels(d.labels);
-          } else {
-            const annMatch = url.match(/\/api\/jobs\/(\d+)\/annotations(?:\?|$)/);
-            if (annMatch) ingestCvatAnnotations(Number(annMatch[1]), JSON.parse(text));
+          } else if (annMatch) {
+            ingestCvatAnnotations(Number(annMatch[1]), JSON.parse(text));
+          } else if (isAnnPatch) {
+            const d = JSON.parse(text);
+            if (Array.isArray(d?.shapes)) {
+              for (const s of d.shapes) if (Number.isInteger(s.id)) cachedJobShapes.set(s.id, s);
+            }
           }
-        } else if (method === 'PATCH' && /\/api\/jobs\/(\d+)\/annotations/.test(url)) {
-          const d = JSON.parse(text);
-          if (Array.isArray(d?.shapes)) {
-            for (const s of d.shapes) if (Number.isInteger(s.id)) cachedJobShapes.set(s.id, s);
-          }
-        }
-      } catch { /* ignore */ }
+        } catch { /* ignore */ }
+      }, 0);
     });
     return origXhrSend.call(this, nextBody);
   };
@@ -609,15 +624,18 @@
   function updateAntispillHeaderButton() {
     const btn = document.getElementById('cvat-antispill-mode-button');
     if (!btn) return;
+    // CRITICAL: skip DOM writes if mode is unchanged to prevent MutationObserver infinite loops!
+    if (btn.dataset.antispillMode === antispillSettings.mode) return;
+    btn.dataset.antispillMode = antispillSettings.mode;
     const meta = ANTISPILL_MODE_META[antispillSettings.mode];
     const icon = btn.querySelector('[data-role="icon"]');
     const label = btn.querySelector('[data-role="label"]');
     if (icon) {
-      icon.textContent = meta.icon;
+      if (icon.textContent !== meta.icon) icon.textContent = meta.icon;
       icon.style.color = meta.color;
     }
     if (label) {
-      label.textContent = meta.short;
+      if (label.textContent !== meta.short) label.textContent = meta.short;
       label.style.color = meta.color;
     }
     btn.title = `Chế độ chống đè mask: ${meta.label} — Click trái để đổi (Chống tràn → Ghi đè → Tắt) · Alt+M · Chuột phải để mở quy tắc`;
@@ -1334,29 +1352,30 @@
     }
     if (modeButton.parentElement !== fullscreen.parentElement || modeButton.nextElementSibling !== button) {
       button.before(modeButton);
+      updateAntispillHeaderButton();
+    } else if (!modeButton.dataset.antispillMode) {
+      updateAntispillHeaderButton();
     }
-    updateAntispillHeaderButton();
   }
 
   function observeSettingsButton() {
     installSettingsButton();
-    const { taskId, jobId } = parseCvatRouteIds();
-    if (jobId) {
-      cachedJobId = jobId;
-      cachedTaskId = taskId;
-      void ensureAntispillData(jobId, taskId);
-    }
+    let lastPath = location.pathname;
     new MutationObserver(() => {
       installSettingsButton();
-      const ids = parseCvatRouteIds();
-      if (ids.jobId && ids.jobId !== cachedJobId) {
-        cachedJobId = ids.jobId;
-        cachedTaskId = ids.taskId;
-        void ensureAntispillData(ids.jobId, ids.taskId);
-      }
-      if (!ids.jobId && antispillPopoverEl) {
-        antispillPopoverEl.remove();
-        antispillPopoverEl = null;
+      if (location.pathname !== lastPath) {
+        lastPath = location.pathname;
+        const ids = parseCvatRouteIds();
+        if (ids.jobId !== cachedJobId) {
+          cachedJobId = ids.jobId;
+          cachedTaskId = ids.taskId;
+          cachedJobShapes.clear();
+          shapesLoadedForJob = null;
+        }
+        if (!ids.jobId && antispillPopoverEl) {
+          antispillPopoverEl.remove();
+          antispillPopoverEl = null;
+        }
       }
     }).observe(document.body, { childList: true, subtree: true });
   }
