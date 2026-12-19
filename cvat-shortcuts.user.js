@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.2.1
+// @version      2.2.2
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -43,8 +43,8 @@
   const ANTISPILL_MAX_MASK_PIXELS = 40_000_000;
   const ANTISPILL_MODE_ORDER = ['clip_new', 'cut_others', 'off'];
   const ANTISPILL_MODE_META = {
-    clip_new: { icon: '🛡', label: 'Tách biên', short: 'Tách biên', color: '#10b981' },
-    cut_others: { icon: '✂', label: 'Ghi đè', short: 'Ghi đè', color: '#f59e0b' },
+    clip_new: { icon: '🛡', label: 'Tách biên (giữ mask cũ)', short: 'Giữ mask cũ', color: '#10b981' },
+    cut_others: { icon: '✂', label: 'Ghi đè (giữ mask mới)', short: 'Giữ mask mới', color: '#f59e0b' },
     off: { icon: '○', label: 'Tắt', short: 'Tắt', color: '#94a3b8' },
   };
   const DEFAULT_ALLOWED_OVERLAP_PAIRS = [
