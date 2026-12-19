@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.2.2
+// @version      2.2.3
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -451,7 +451,46 @@
     }
   }
 
-  // Listen for CVAT mask finish button (✓) in capture phase (works for both mouse click & Alt+Enter shortcut!)
+  let watchedReduxStore = null;
+
+  function installReduxMaskFinishWatcher() {
+    const store = findCvatReduxStore();
+    if (!store || watchedReduxStore === store) return;
+    watchedReduxStore = store;
+    let prevFrame = store.getState()?.annotation?.player?.frame?.number;
+    let prevSnap = snapshotMaskStates(store.getState()?.annotation?.annotations?.states || []);
+
+    store.subscribe(() => {
+      const state = store.getState();
+      const frame = state?.annotation?.player?.frame?.number;
+      const allStates = state?.annotation?.annotations?.states || [];
+      if (frame !== prevFrame) {
+        prevFrame = frame;
+        prevSnap = snapshotMaskStates(allStates);
+        return;
+      }
+      if (realtimeTrimRunning || antispillSettings.mode === 'off') {
+        prevSnap = snapshotMaskStates(allStates);
+        return;
+      }
+      const changed = allStates.some((st) => {
+        if (st.shapeType !== 'mask' || st.outside || st.hidden) return false;
+        const prev = prevSnap.get(st.clientID);
+        if (!prev) return true;
+        const curLen = Array.isArray(st.points) ? st.points.length : 0;
+        if (curLen !== prev.len) return true;
+        const curHead = Array.isArray(st.points) ? st.points.slice(0, 6).join(',') : '';
+        return curHead !== prev.head;
+      });
+      if (changed) {
+        const snapBefore = prevSnap;
+        prevSnap = snapshotMaskStates(allStates);
+        void applyRealtimeAfterMaskFinish(snapBefore);
+      }
+    });
+  }
+
+  // Listen for CVAT mask finish button (✓) in capture phase
   document.addEventListener('click', (event) => {
     if (antispillSettings.mode === 'off') return;
     if (!(event.target instanceof Element)) return;
@@ -1235,6 +1274,7 @@
   };
 
   function updateAntispillHeaderButton() {
+    installReduxMaskFinishWatcher();
     const btn = document.getElementById('cvat-antispill-mode-button');
     if (!btn) return;
     // CRITICAL: skip DOM writes if mode is unchanged to prevent MutationObserver infinite loops!
