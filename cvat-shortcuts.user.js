@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.1.6
+// @version      2.1.7
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -931,6 +931,35 @@
     return { modified: bodyModified, bodyObj };
   }
 
+  function findSuspectPersonVehiclePairs(maskStates) {
+    const suspectClientIds = new Set();
+    let suspectPairCount = 0;
+    const decoded = maskStates.map((st) => ({
+      st,
+      label: st.label?.name || '',
+      mask: decodeMaskFromPoints(st.points),
+    }));
+    for (let i = 0; i < decoded.length; i++) {
+      const a = decoded[i];
+      if (!a.mask) continue;
+      for (let j = i + 1; j < decoded.length; j++) {
+        const b = decoded[j];
+        if (!b.mask || !isPersonVehiclePair(a.label, b.label)) continue;
+        if (!maskBboxIntersects(a.mask, b.mask)) continue;
+        const overlapPx = countOverlapPixels(a.mask, b.mask);
+        if (overlapPx <= 0) continue;
+        const personMask = PERSON_LABELS.has(a.label.trim().toLowerCase()) ? a.mask : b.mask;
+        const personPx = countMaskPixels(personMask);
+        if (personPx > 0 && (overlapPx / personPx) < 0.85) {
+          suspectClientIds.add(a.st.clientID);
+          suspectClientIds.add(b.st.clientID);
+          suspectPairCount++;
+        }
+      }
+    }
+    return { suspectClientIds, suspectPairCount };
+  }
+
   async function cleanCurrentFrameMasks() {
     // Prefer instant ZERO-F5 live Redux editing when available!
     const store = findCvatReduxStore();
@@ -970,18 +999,35 @@
         }
       }
 
-      if (updatedMap.size === 0) {
-        showAntispillToast(`Frame ${frameNum ?? '?'} không có cặp mask nào vi phạm quy tắc chồng lấn.`, 'success');
+      const { suspectClientIds, suspectPairCount } = findSuspectPersonVehiclePairs(maskStates);
+
+      if (updatedMap.size === 0 && suspectClientIds.size === 0) {
+        showAntispillToast(`Frame ${frameNum ?? '?'} không có cặp mask nào vi phạm.`, 'success');
         return;
       }
 
       try {
-        lastCutUndo = { kind: 'live', frame: frameNum, items: [...originalsMap.values()] };
-        for (const st of updatedMap.values()) {
-          await st.save();
+        if (updatedMap.size > 0) {
+          lastCutUndo = { kind: 'live', frame: frameNum, items: [...originalsMap.values()] };
+          for (const st of updatedMap.values()) {
+            await st.save();
+          }
+        }
+        if (suspectClientIds.size > 0) {
+          for (const st of allStates) {
+            if (!suspectClientIds.has(st.clientID) && !st.hidden) {
+              st.hidden = true;
+              await st.save();
+            }
+          }
         }
         await refreshCvatCanvasFromStore(store);
-        showAntispillToast(`✓ Khử trùng: ${totalRemoved.toLocaleString()} px (${updatedMap.size} mask)`, 'success', 2600);
+        if (suspectClientIds.size > 0) {
+          const cutPart = updatedMap.size > 0 ? `✓ Khử ${totalRemoved.toLocaleString()} px · ` : '';
+          showAntispillToast(`${cutPart}⚠ ${suspectPairCount} cặp người-xe cần kiểm tra`, 'warn', 4000);
+        } else {
+          showAntispillToast(`✓ Khử trùng: ${totalRemoved.toLocaleString()} px (${updatedMap.size} mask)`, 'success', 2600);
+        }
         return;
       } catch (err) {
         console.warn('[CVAT Anti-Spill] Live clean failed, fallback to API:', err);
