@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.1.8
+// @version      2.1.9
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -983,6 +983,9 @@
         return;
       }
       const sorted = [...maskStates].sort((a, b) => {
+        const la = a.lock ? 0 : 1;
+        const lb = b.lock ? 0 : 1;
+        if (la !== lb) return la - lb;
         const pa = getMaskKeepPriority(a.label?.name);
         const pb = getMaskKeepPriority(b.label?.name);
         if (pa !== pb) return pa - pb;
