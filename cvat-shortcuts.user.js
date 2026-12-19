@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.1.1
+// @version      2.1.2
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -1698,12 +1698,17 @@
     ['polygon-minus', 'Polygon — bớt vùng', 'R'],
     ['form', 'Đổi Circle / Square', 'Alt+Q'],
     ['rectangle', 'Draw rectangle', ''],
+    ['clean-frame', 'Khử đè frame này', ''],
   ];
   const maskDefaults = Object.fromEntries(maskActions.map(([id, , key]) => [id, key]));
   let maskSettings = { ...maskDefaults };
   try {
     const saved = JSON.parse(localStorage.getItem(MASK_STORAGE_KEY));
-    if (saved && maskActions.every(([id]) => typeof saved[id] === 'string')) maskSettings = saved;
+    if (saved && typeof saved === 'object') {
+      for (const [id] of maskActions) {
+        if (typeof saved[id] === 'string') maskSettings[id] = saved[id];
+      }
+    }
   } catch (error) { console.warn('[CVAT] Không đọc được cấu hình mask:', error); }
 
   function openSettings() {
@@ -2003,6 +2008,13 @@
     if (document.getElementById('cvat-shortcut-settings') || handleTabLock(event)) return;
     if (event.type === 'pointerdown' && (!(event.target instanceof Element) ||
       !event.target.closest('#cvat_canvas_wrapper, .cvat-brush-tools-toolbox'))) return;
+    const cleanFrameKey = maskSettings['clean-frame'];
+    if (cleanFrameKey && cleanFrameKey === keyName(event)) {
+      if (isEditing(event.target) || !document.querySelector('.cvat-objects-sidebar')) return;
+      event.preventDefault(); event.stopImmediatePropagation();
+      if ((event.type === 'keydown' && !event.repeat) || event.type === 'pointerdown') void cleanCurrentFrameMasks();
+      return;
+    }
     const rectKey = maskSettings.rectangle;
     if (rectKey && rectKey === keyName(event)) {
       if (isEditing(event.target)) return;
