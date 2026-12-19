@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.1.5
+// @version      2.1.6
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -282,10 +282,15 @@
       if (otherState.shapeType !== 'mask' || otherState.outside || otherState.hidden) continue;
       if (mode === 'cut_others' && otherState.lock) continue;
       const otherLabel = otherState.label?.name || '';
-      if (isMaskOverlapAllowed(targetLabel, otherLabel)) continue;
+      if (!isMaskOverlapAllowed(targetLabel, otherLabel) && !isPersonVehiclePair(targetLabel, otherLabel)) {
+        // proceed
+      } else if (isMaskOverlapAllowed(targetLabel, otherLabel) && !isPersonVehiclePair(targetLabel, otherLabel)) {
+        continue;
+      }
 
       const other = decodeMaskFromPoints(otherState.points);
       if (!other || !maskBboxIntersects(target, other)) continue;
+      if (shouldSkipAllowedOverlap(target, other, targetLabel, otherLabel)) continue;
 
       const x1 = Math.max(target.left, other.left);
       const y1 = Math.max(target.top, other.top);
@@ -524,6 +529,50 @@
     return cachedLabelNameById.get(Number(labelId)) || `label_${labelId}`;
   }
 
+  const PERSON_LABELS = new Set(['person', 'head']);
+  const VEHICLE_LABELS = new Set(['car', 'bus', 'truck', 'van', 'vehicle']);
+  const PERSON_IN_VEHICLE_MIN_RATIO = 0.25;
+
+  function isPersonVehiclePair(labelA, labelB) {
+    const a = String(labelA || '').trim().toLowerCase();
+    const b = String(labelB || '').trim().toLowerCase();
+    return (PERSON_LABELS.has(a) && VEHICLE_LABELS.has(b)) || (PERSON_LABELS.has(b) && VEHICLE_LABELS.has(a));
+  }
+
+  function countMaskPixels(mask) {
+    let count = 0;
+    const d = mask.data;
+    for (let i = 0; i < d.length; i++) if (d[i]) count++;
+    return count;
+  }
+
+  function countOverlapPixels(a, b) {
+    const x1 = Math.max(a.left, b.left);
+    const y1 = Math.max(a.top, b.top);
+    const x2 = Math.min(a.right, b.right);
+    const y2 = Math.min(a.bottom, b.bottom);
+    if (x2 < x1 || y2 < y1) return 0;
+    let overlap = 0;
+    for (let y = y1; y <= y2; y++) {
+      const aRow = (y - a.top) * a.width;
+      const bRow = (y - b.top) * b.width;
+      for (let x = x1; x <= x2; x++) {
+        if (a.data[aRow + (x - a.left)] && b.data[bRow + (x - b.left)]) overlap++;
+      }
+    }
+    return overlap;
+  }
+
+  function shouldSkipAllowedOverlap(target, other, targetLabel, otherLabel) {
+    if (!isMaskOverlapAllowed(targetLabel, otherLabel)) return false;
+    if (!isPersonVehiclePair(targetLabel, otherLabel)) return true;
+    const personMask = PERSON_LABELS.has(String(targetLabel || '').trim().toLowerCase()) ? target : other;
+    const personPx = countMaskPixels(personMask);
+    if (personPx === 0) return true;
+    const overlapPx = countOverlapPixels(target, other);
+    return (overlapPx / personPx) >= PERSON_IN_VEHICLE_MIN_RATIO;
+  }
+
   function isMaskOverlapAllowed(labelA, labelB) {
     const a = String(labelA || '').trim().toLowerCase();
     const b = String(labelB || '').trim().toLowerCase();
@@ -630,10 +679,11 @@
       if (Number(otherShape.frame) !== Number(targetShape.frame)) continue;
       if (targetShape.id != null && otherShape.id === targetShape.id) continue;
       const otherLabel = getCachedLabelName(otherShape.label_id);
-      if (isMaskOverlapAllowed(targetLabel, otherLabel)) continue;
+      if (isMaskOverlapAllowed(targetLabel, otherLabel) && !isPersonVehiclePair(targetLabel, otherLabel)) continue;
 
       const other = decodeCvatMaskShape(otherShape);
       if (!other || !maskBboxIntersects(target, other)) continue;
+      if (shouldSkipAllowedOverlap(target, other, targetLabel, otherLabel)) continue;
 
       const x1 = Math.max(target.left, other.left);
       const y1 = Math.max(target.top, other.top);
