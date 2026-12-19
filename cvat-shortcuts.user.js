@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.1.7
+// @version      2.1.8
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -960,6 +960,16 @@
     return { suspectClientIds, suspectPairCount };
   }
 
+  const BACKGROUND_LABELS = new Set([
+    'ground', 'road', 'sidewalk', 'sky', 'building', 'structure',
+    'vegetation', 'terrain', 'wall', 'fence', 'background',
+  ]);
+
+  function getMaskKeepPriority(labelName) {
+    const l = String(labelName || '').trim().toLowerCase();
+    return BACKGROUND_LABELS.has(l) ? 1 : 0; // 0 = foreground (keep), 1 = background (cut)
+  }
+
   async function cleanCurrentFrameMasks() {
     // Prefer instant ZERO-F5 live Redux editing when available!
     const store = findCvatReduxStore();
@@ -973,6 +983,9 @@
         return;
       }
       const sorted = [...maskStates].sort((a, b) => {
+        const pa = getMaskKeepPriority(a.label?.name);
+        const pb = getMaskKeepPriority(b.label?.name);
+        if (pa !== pb) return pa - pb;
         const da = decodeMaskFromPoints(a.points);
         const db = decodeMaskFromPoints(b.points);
         return ((da ? da.width * da.height : 0) - (db ? db.width * db.height : 0));
