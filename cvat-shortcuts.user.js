@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.2.3
+// @version      2.2.4
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -1840,10 +1840,6 @@
     { shortcut: 'Alt+`', type: 'name', value: 'licenseplate' },
   ];
   const keyName = (event) => {
-    if (event.type === 'pointerdown') {
-      const mouse = { 0: 'MouseLeft', 1: 'MouseMiddle', 2: 'MouseRight', 3: 'MouseBack', 4: 'MouseForward' }[event.button];
-      return mouse ? [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift', event.metaKey && 'Meta', mouse].filter(Boolean).join('+') : '';
-    }
     const code = event.code;
     const key = /^Key[A-Z]$/.test(code) ? code.slice(3) :
       /^Digit[0-9]$/.test(code) ? code.slice(5) :
@@ -1851,10 +1847,11 @@
     if (['Control', 'Alt', 'Shift', 'Meta', 'Unidentified'].includes(key)) return '';
     return [event.ctrlKey && 'Ctrl', event.altKey && 'Alt', event.shiftKey && 'Shift', event.metaKey && 'Meta', key].filter(Boolean).join('+');
   };
+  const isMouseShortcut = value => /(?:^|\+)Mouse(?:Left|Middle|Right|Back|Forward)$/.test(value);
   function loadSettings() {
     try {
       const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
-      if (Array.isArray(saved) && saved.every(x => x && typeof x.shortcut === 'string' && ['number', 'name'].includes(x.type) && typeof x.value === 'string')) return saved;
+      if (Array.isArray(saved) && saved.every(x => x && typeof x.shortcut === 'string' && ['number', 'name'].includes(x.type) && typeof x.value === 'string')) return saved.filter(row => !isMouseShortcut(row.shortcut));
     } catch (error) { console.warn('[CVAT] Không đọc được cấu hình:', error); }
     return defaults.map(x => ({ ...x }));
   }
@@ -1876,7 +1873,7 @@
     const saved = JSON.parse(localStorage.getItem(MASK_STORAGE_KEY));
     if (saved && typeof saved === 'object') {
       for (const [id] of maskActions) {
-        if (typeof saved[id] === 'string') maskSettings[id] = saved[id];
+        if (typeof saved[id] === 'string') maskSettings[id] = isMouseShortcut(saved[id]) ? '' : saved[id];
       }
     }
   } catch (error) { console.warn('[CVAT] Không đọc được cấu hình mask:', error); }
@@ -1915,32 +1912,35 @@
     overlay.appendChild(box);
     const header = document.createElement('div'); header.className = 'shortcut-header'; box.appendChild(header);
     const title = document.createElement('h3'); title.textContent = 'Cài đặt phím tắt'; header.appendChild(title);
-    const help = document.createElement('p'); help.className = 'shortcut-help'; help.textContent = 'Nhấp vào ô phím rồi bấm phím hoặc nút chuột muốn gán. Số CVAT là nhãn tương ứng Ctrl+0 đến Ctrl+9; tên label phải khớp tên trong task. Cấu hình lưu riêng cho từng địa chỉ CVAT.'; header.appendChild(help);
+    const help = document.createElement('p'); help.className = 'shortcut-help'; help.textContent = 'Nhấp vào ô phím rồi nhấn phím hoặc tổ hợp phím muốn gán. Số CVAT là nhãn tương ứng Ctrl+0 đến Ctrl+9; tên label phải khớp tên trong task. Cấu hình lưu riêng cho từng địa chỉ CVAT.'; header.appendChild(help);
     const table = document.createElement('div'); table.className = 'shortcut-table'; box.appendChild(table);
     const message = document.createElement('p'); message.className = 'shortcut-message'; box.appendChild(message);
     const footer = document.createElement('div'); footer.className = 'shortcut-footer'; box.appendChild(footer);
     let rows = shortcuts.map(x => ({ ...x }));
-    let armedInput = null;
-    const armInput = (input) => { armedInput = input; input.placeholder = 'Bấm phím hoặc nút chuột…'; input.style.borderColor = '#1769c2'; };
-    const disarmInput = () => { if (armedInput) { armedInput.placeholder = 'Nhấp để gán phím/chuột'; armedInput.style.borderColor = ''; armedInput = null; } };
-    overlay.addEventListener('pointerdown', e => {
-      if (!armedInput) return;
-      e.preventDefault(); e.stopImmediatePropagation();
-      const name = keyName(e);
-      const input = armedInput; disarmInput();
-      if (name) { const event = new CustomEvent('shortcut-mouse-assigned', { detail: name }); input.dispatchEvent(event); }
-    }, true);
+    function bindShortcut(input, update) {
+      input.placeholder = 'Nhấn phím để gán';
+      input.addEventListener('keydown', e => {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (e.repeat) return;
+        const clear = ['Backspace', 'Delete'].includes(e.key);
+        const name = clear ? '' : keyName(e);
+        if (!clear && !name) return;
+        input.value = name;
+        update(name);
+        input.blur();
+      });
+    }
     let maskDraft = { ...maskSettings };
     function render() {
       table.replaceChildren();
       const maskTitle = document.createElement('h3'); maskTitle.textContent = 'Edit mask / DPM'; maskTitle.style.cssText = 'font-size:16px;margin:18px 0 8px'; table.appendChild(maskTitle);
-      const note = document.createElement('p'); note.textContent = 'Các phím mask dùng khi thanh mask mở. Draw rectangle dùng trong màn hình annotation. Gán bằng bàn phím hoặc chuột; xóa bằng Backspace/Delete. Chế độ tách mask: Alt+M hoặc nút trên thanh công cụ ngang.'; note.className = 'shortcut-help'; table.appendChild(note);
+      const note = document.createElement('p'); note.textContent = 'Các phím mask dùng khi thanh mask mở. Draw rectangle dùng trong màn hình annotation. Gán bằng bàn phím; xóa bằng Backspace/Delete. Chế độ tách mask: Alt+M hoặc nút trên thanh công cụ ngang.'; note.className = 'shortcut-help'; table.appendChild(note);
       for (const [id, label] of maskActions) {
         const line = document.createElement('div'); line.className = 'shortcut-row'; line.style.gridTemplateColumns = '1fr 160px';
         const text = document.createElement('span'); text.textContent = label;
         const input = document.createElement('input'); input.readOnly = true; input.value = maskDraft[id]; input.placeholder = 'Chưa gán'; input.setAttribute('aria-label', label);
-        const assign = e => { e.preventDefault(); e.stopImmediatePropagation(); if (['Backspace', 'Delete'].includes(e.key)) { maskDraft[id] = ''; input.value = ''; return; } const key = keyName(e); if (key) { maskDraft[id] = key; input.value = key; } };
-        input.placeholder = 'Nhấp để gán phím/chuột'; input.addEventListener('click', () => armInput(input)); input.addEventListener('keydown', e => { if (!armedInput) return; assign(e); disarmInput(); }); input.addEventListener('shortcut-mouse-assigned', e => { maskDraft[id] = e.detail; input.value = e.detail; });
+        bindShortcut(input, name => { maskDraft[id] = name; });
         line.append(text, input); table.appendChild(line);
       }
       const labelTitle = document.createElement('h3'); labelTitle.textContent = 'Đổi label'; labelTitle.style.cssText = 'font-size:16px;margin:22px 0 8px'; table.appendChild(labelTitle);
@@ -1951,8 +1951,7 @@
       rows.forEach((row, index) => {
         const line = document.createElement('div'); line.className = 'shortcut-row';
         const key = document.createElement('input'); key.type = 'text'; key.readOnly = true; key.value = row.shortcut; key.placeholder = 'Bấm phím'; key.title = 'Nhấp vào đây rồi bấm tổ hợp phím';
-        const assign = e => { e.preventDefault(); e.stopImmediatePropagation(); const name = keyName(e); if (name) { row.shortcut = name; key.value = name; } };
-        key.placeholder = 'Nhấp để gán phím/chuột'; key.addEventListener('click', () => armInput(key)); key.addEventListener('keydown', e => { if (!armedInput) return; assign(e); disarmInput(); }); key.addEventListener('shortcut-mouse-assigned', e => { row.shortcut = e.detail; key.value = e.detail; });
+        bindShortcut(key, name => { row.shortcut = name; });
         const type = document.createElement('select');
         for (const [value, label] of [['number', 'Số CVAT'], ['name', 'Tên label']]) { const opt = document.createElement('option'); opt.value = value; opt.textContent = label; type.appendChild(opt); }
         type.value = row.type; type.addEventListener('change', () => { row.type = type.value; value.placeholder = row.type === 'name' ? 'Tên label chính xác' : 'Số từ 0 đến 9'; });
@@ -2176,13 +2175,11 @@
     if (event.isComposing || event.target === document) return;
 
     if (document.getElementById('cvat-shortcut-settings') || handleTabLock(event)) return;
-    if (event.type === 'pointerdown' && (!(event.target instanceof Element) ||
-      !event.target.closest('#cvat_canvas_wrapper, .cvat-brush-tools-toolbox'))) return;
     const cleanFrameKey = maskSettings['clean-frame'];
     if (cleanFrameKey && cleanFrameKey === keyName(event)) {
       if (isEditing(event.target) || !document.querySelector('.cvat-objects-sidebar')) return;
       event.preventDefault(); event.stopImmediatePropagation();
-      if ((event.type === 'keydown' && !event.repeat) || event.type === 'pointerdown') void cleanCurrentFrameMasks();
+      if (event.type === 'keydown' && !event.repeat) void cleanCurrentFrameMasks();
       return;
     }
     const rectKey = maskSettings.rectangle;
@@ -2191,7 +2188,7 @@
       const control = document.querySelector('.cvat-draw-rectangle-control:not(.cvat-disabled-canvas-control)');
       if (!control) return;
       event.preventDefault(); event.stopImmediatePropagation();
-      if ((event.type === 'keydown' && !event.repeat) || event.type === 'pointerdown') void activateRectangleDrawing(control);
+      if (event.type === 'keydown' && !event.repeat) void activateRectangleDrawing(control);
       return;
     }
     const toolbox = [...document.querySelectorAll('.cvat-brush-tools-toolbox')].find(isVisible);
@@ -2205,7 +2202,7 @@
         button && isVisible(button) && !button.disabled && button.getAttribute('aria-disabled') !== 'true';
       if (!available) return;
       event.preventDefault(); event.stopImmediatePropagation();
-      if (!((event.type === 'keydown' && !event.repeat) || event.type === 'pointerdown')) return;
+      if (!(event.type === 'keydown' && !event.repeat)) return;
       if (id === 'form') void toggleBrushForm(selector);
       else button.click();
       return;
@@ -2217,17 +2214,11 @@
     if (mapping.type === 'name') {
       event.preventDefault();
       event.stopImmediatePropagation();
-      if ((event.type === 'keydown' && !event.repeat) || event.type === 'pointerdown') void switchActiveObjectToLabel(mapping.value);
+      if (event.type === 'keydown' && !event.repeat) void switchActiveObjectToLabel(mapping.value);
       return;
     }
     const labelNumber = mapping.value;
 
-    if (event.type === 'pointerdown') {
-      event.preventDefault(); event.stopImmediatePropagation();
-      const keyCode = 48 + Number(mapping.value);
-      event.target.dispatchEvent(new KeyboardEvent('keydown', { key: mapping.value, code: `Digit${mapping.value}`, keyCode, which: keyCode, ctrlKey: true, bubbles: true, cancelable: true }));
-      return;
-    }
     if (event.type === 'keydown') event.preventDefault();
 
     const keyCode = 48 + Number(labelNumber);
@@ -2256,7 +2247,7 @@
     }
   }
 
-  for (const type of ['keydown', 'keypress', 'keyup', 'pointerdown']) {
+  for (const type of ['keydown', 'keypress', 'keyup']) {
     window.addEventListener(type, handleLabelShortcut, true);
   }
 })();
