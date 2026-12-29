@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.0
+// @version      2.3.1
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -37,7 +37,7 @@
   }
 
   // =========================================================================
-  // MODULE CHỐNG TRÀN / GHI ĐÈ MASK (Whitelist + Bảo vệ % + Hoàn tác + API Hook)
+  // MODULE CHỐNG TRÀN / GHI ĐÈ MASK (Chỉ sửa mask trực tiếp trong CVAT, không chặn lưu)
   // =========================================================================
   const ANTISPILL_STORAGE_KEY = 'cvat-tools-antispill-settings-v1';
   const ANTISPILL_MAX_MASK_PIXELS = 40_000_000;
@@ -47,6 +47,11 @@
     cut_others: { icon: '✂', label: 'Ghi đè (giữ mask mới)', short: 'Giữ mask mới', color: '#f59e0b' },
     off: { icon: '○', label: 'Tắt', short: 'Tắt', color: '#94a3b8' },
   };
+  const EXTRA_PAIRS = [
+    'bus|person', 'person|truck', 'person|van',
+    'bicycle|head', 'head|motorbike',
+    'bus|licenseplate', 'licenseplate|truck', 'licenseplate|van',
+  ];
   const DEFAULT_ALLOWED_OVERLAP_PAIRS = [
     'head|person',
     'bus|head',
@@ -60,8 +65,11 @@
     'person|vehicle',
     'bicycle|person',
     'motorbike|person',
+    ...EXTRA_PAIRS,
   ];
   const DEFAULT_ANTISPILL_SETTINGS = {
+    rulesVersion: 2,
+    fitHead: false,
     mode: 'clip_new', // 'clip_new' | 'cut_others' | 'off'
     allowedPairs: [...DEFAULT_ALLOWED_OVERLAP_PAIRS],
     applySameLabel: false,
@@ -79,11 +87,13 @@
         return { ...DEFAULT_ANTISPILL_SETTINGS, allowedPairs: [...DEFAULT_ALLOWED_OVERLAP_PAIRS] };
       }
       return {
+        rulesVersion: 2,
         fitHead: raw.fitHead === true,
         mode: ANTISPILL_MODE_ORDER.includes(raw.mode) ? raw.mode : DEFAULT_ANTISPILL_SETTINGS.mode,
         allowedPairs: Array.isArray(raw.allowedPairs)
           ? [...new Set([
-              ...DEFAULT_ALLOWED_OVERLAP_PAIRS,
+              'head|person',
+              ...(raw.rulesVersion === 2 ? [] : EXTRA_PAIRS),
               ...raw.allowedPairs.filter((s) => typeof s === 'string' && s.includes('|')).map((s) => {
                 const [x, y] = s.split('|');
                 return normalizeLabelPair(x, y);
@@ -102,16 +112,8 @@
 
   let antispillSettings = loadAntispillSettings();
   let lastCutUndo = null;
-  let cachedJobId = null;
-  let cachedTaskId = null;
-  const cachedLabelNameById = new Map();
-  const cachedJobShapes = new Map(); // shapeId -> shape
-  let shapesLoadedForJob = null;
-  let isProcessingInternalPatch = false;
   let antispillPopoverEl = null;
-  let isFetchingAntispillData = false;
   let cachedReduxStore = null;
-  let lastRealtimeAppliedSig = '';
   let realtimeTrimRunning = false;
 
   // ── Access CVAT 2.x Redux Store + Live ObjectStates for ZERO-F5 Realtime Editing ──
@@ -183,67 +185,6 @@
     return null;
   }
 
-  async function refreshCvatCanvasFromStore(store) {
-    try {
-      const rootState = store.getState();
-      const job = rootState?.annotation?.job?.instance;
-      const frame = rootState?.annotation?.player?.frame?.number;
-      const ann = rootState?.annotation?.annotations;
-      if (!job || !Number.isInteger(frame) || !ann) return false;
-      const freshStates = await job.annotations.get(frame, false, ann.filters || []);
-      let minZ = 0;
-      let maxZ = 0;
-      if (freshStates.length > 0) {
-        const zList = freshStates.map((s) => (Number.isFinite(s.zOrder) ? s.zOrder : 0));
-        minZ = Math.min(...zList);
-        maxZ = Math.max(...zList);
-      }
-      let history;
-      try { history = await job.actions.get(); } catch { history = ann.history; }
-      store.dispatch({
-        type: 'UPDATE_ANNOTATIONS_SUCCESS',
-        payload: {
-          states: freshStates,
-          history,
-          minZ,
-          maxZ,
-        },
-      });
-      return true;
-    } catch (err) {
-      console.warn('[CVAT Anti-Spill] Không thể làm mới canvas realtime:', err);
-      return false;
-    }
-  }
-
-  function stateToMaskShape(state) {
-    return {
-      id: state.serverID ?? state.clientID,
-      clientID: state.clientID,
-      serverID: state.serverID,
-      label: state.label?.name || '',
-      label_id: state.label?.id,
-      frame: state.frame,
-      type: state.shapeType,
-      outside: state.outside,
-      lock: state.lock,
-      hidden: state.hidden,
-      points: state.points,
-    };
-  }
-
-  function snapshotMaskStates(states) {
-    const map = new Map();
-    for (const s of states) {
-      if (s.shapeType !== 'mask' || s.outside) continue;
-      const pts = s.points;
-      if (!Array.isArray(pts) || pts.length < 5) continue;
-      const sig = pts.join(',');
-      map.set(s.clientID, sig);
-    }
-    return map;
-  }
-
   function decodeMaskFromPoints(pts) {
     if (!Array.isArray(pts) || pts.length < 5) return null;
     const left = Math.round(pts[pts.length - 4]);
@@ -253,8 +194,10 @@
     const width = right - left + 1;
     const height = bottom - top + 1;
     const total = width * height;
-    if (width <= 0 || height <= 0 || total > ANTISPILL_MAX_MASK_PIXELS) return null;
+    if (![left, top, right, bottom].every(Number.isSafeInteger) || left < 0 || top < 0 || width <= 0 || height <= 0 || total > ANTISPILL_MAX_MASK_PIXELS) return null;
     const rle = pts.slice(0, -4);
+    if (!rle.every(run => Number.isSafeInteger(run) && run >= 0) ||
+        rle.reduce((sum, run) => sum + run, 0) !== total) return null;
     const data = new Uint8Array(total);
     let offset = 0;
     let fg = false;
@@ -268,403 +211,6 @@
     }
     return { left, top, right, bottom, width, height, data };
   }
-
-  function processLiveObjectStates(targetState, allStates, mode, options = {}) {
-    const target = decodeMaskFromPoints(targetState.points);
-    if (!target) return { clippedPixels: 0, newPoints: null, cuts: [], skipped: [] };
-    const targetLabel = targetState.label?.name || '';
-    let clippedPixels = 0;
-    let targetModified = false;
-    const cuts = [];
-    const skipped = [];
-
-    for (const otherState of allStates) {
-      if (otherState.clientID === targetState.clientID) continue;
-      if (otherState.shapeType !== 'mask' || otherState.outside || otherState.hidden) continue;
-      if (mode === 'cut_others' && otherState.lock) continue;
-      const otherLabel = otherState.label?.name || '';
-      const allowed = isMaskOverlapAllowed(targetLabel, otherLabel, Boolean(options.forceSameLabel));
-      if (allowed && !isPersonVehiclePair(targetLabel, otherLabel)) continue;
-
-      const other = decodeMaskFromPoints(otherState.points);
-      if (!other || !maskBboxIntersects(target, other)) continue;
-      if (shouldSkipAllowedOverlap(target, other, targetLabel, otherLabel)) continue;
-
-      const x1 = Math.max(target.left, other.left);
-      const y1 = Math.max(target.top, other.top);
-      const x2 = Math.min(target.right, other.right);
-      const y2 = Math.min(target.bottom, other.bottom);
-
-      if (mode === 'clip_new') {
-        for (let y = y1; y <= y2; y++) {
-          const tRow = (y - target.top) * target.width;
-          const oRow = (y - other.top) * other.width;
-          for (let x = x1; x <= x2; x++) {
-            const ti = tRow + (x - target.left);
-            const oi = oRow + (x - other.left);
-            if (target.data[ti] && other.data[oi]) {
-              target.data[ti] = 0;
-              clippedPixels += 1;
-              targetModified = true;
-            }
-          }
-        }
-      } else if (mode === 'cut_others') {
-        let origPx = 0;
-        let cutPx = 0;
-        for (let y = 0; y < other.height; y++) {
-          const row = y * other.width;
-          for (let x = 0; x < other.width; x++) if (other.data[row + x]) origPx += 1;
-        }
-        for (let y = y1; y <= y2; y++) {
-          const tRow = (y - target.top) * target.width;
-          const oRow = (y - other.top) * other.width;
-          for (let x = x1; x <= x2; x++) {
-            const ti = tRow + (x - target.left);
-            const oi = oRow + (x - other.left);
-            if (target.data[ti] && other.data[oi]) {
-              other.data[oi] = 0;
-              cutPx += 1;
-            }
-          }
-        }
-        if (cutPx === 0) continue;
-        const pct = origPx > 0 ? (cutPx / origPx) * 100 : 100;
-        if (cutPx >= origPx) {
-          skipped.push({ id: otherState.clientID, label: otherLabel, reason: 'empty' });
-          continue;
-        }
-        if (pct > antispillSettings.maxCutPercent) {
-          skipped.push({ id: otherState.clientID, label: otherLabel, reason: 'threshold', pct });
-          continue;
-        }
-        const nextPoints = encodeGridToCvatPoints(other.data, other.width, other.height, other.left, other.top);
-        if (!nextPoints) {
-          skipped.push({ id: otherState.clientID, label: otherLabel, reason: 'empty' });
-          continue;
-        }
-        cuts.push({
-          state: otherState,
-          prevPoints: [...otherState.points],
-          nextPoints,
-          removedPixels: cutPx,
-          label: otherLabel,
-        });
-      }
-    }
-
-    const newPoints = targetModified
-      ? encodeGridToCvatPoints(target.data, target.width, target.height, target.left, target.top)
-      : null;
-
-    return { clippedPixels, newPoints, targetModified, cuts, skipped };
-  }
-
-
-  function fitHead(head, people) {
-    if (head.lock || head.hidden || head.outside || head.shapeType !== 'mask' ||
-        head.label?.name?.trim().toLowerCase() !== 'head') return null;
-    const h = decodeMaskFromPoints(head.points);
-    if (!h) return null;
-    const size = countMaskPixels(h);
-    let best = null, score = 0, second = 0;
-    for (const person of people) {
-      if (person.shapeType !== 'mask' || person.outside || person.hidden ||
-          person.label?.name?.trim().toLowerCase() !== 'person') continue;
-      const pts = person.points;
-      if (!pts || pts.at(-4) > h.right || pts.at(-3) > h.bottom ||
-          pts.at(-2) < h.left || pts.at(-1) < h.top) continue;
-      const p = decodeMaskFromPoints(pts);
-      if (!p) continue;
-      const overlap = countOverlapPixels(h, p);
-      if (overlap > score) {
-        second = score;
-        score = overlap;
-        best = p;
-      } else second = Math.max(second, overlap);
-    }
-    if (!best || score === size || score < size * 0.5 || second >= score * 0.9) return null;
-    for (let i = 0; i < h.data.length; i++) {
-      if (!h.data[i]) continue;
-      const x = h.left + i % h.width - best.left;
-      const y = h.top + Math.floor(i / h.width) - best.top;
-      if (x < 0 || y < 0 || x >= best.width || y >= best.height ||
-          !best.data[y * best.width + x]) h.data[i] = 0;
-    }
-    return encodeGridToCvatPoints(h.data, h.width, h.height, h.left, h.top);
-  }
-
-  async function applyRealtimeAfterMaskFinish(beforeSnap, finish = false, manual = false) {
-    const fit = manual || (finish && antispillSettings.fitHead);
-    if (realtimeTrimRunning) {
-      if (manual) showAntispillToast('Đang xử lý mask, thử lại sau.', 'warn');
-      return;
-    }
-    if (!fit && antispillSettings.mode === 'off') return;
-    const store = findCvatReduxStore();
-    if (!store) return showAntispillToast('Chưa kết nối được với CVAT.', 'warn');
-    const frameAtStart = store.getState()?.annotation?.player?.frame?.number;
-    const jobAtStart = store.getState()?.annotation?.job?.instance;
-    const sameFrame = () => store.getState()?.annotation?.player?.frame?.number === frameAtStart &&
-      store.getState()?.annotation?.job?.instance === jobAtStart;
-    let fitted = 0;
-    const undoItems = [];
-
-
-
-
-
-    realtimeTrimRunning = true;
-    try {
-      // Poll briefly until CVAT commits the brush/polygon stroke into Redux states
-      let changedStates = [];
-      let allStates = [];
-      for (let attempt = 0; attempt < 15; attempt++) {
-        if (manual) {
-          allStates = store.getState()?.annotation?.annotations?.states || [];
-          changedStates = allStates;
-          break;
-        }
-        await wait(120);
-        if (!sameFrame()) return;
-        allStates = store.getState()?.annotation?.annotations?.states || [];
-        const nowSnap = snapshotMaskStates(allStates);
-        changedStates = [];
-        for (const s of allStates) {
-          if (s.shapeType !== 'mask' || s.outside) continue;
-          const prevSig = beforeSnap.get(s.clientID);
-          const curSig = nowSnap.get(s.clientID);
-          if (curSig && curSig !== prevSig) {
-            changedStates.push(s);
-          }
-        }
-        if (changedStates.length > 0) break;
-      }
-
-      if (!manual && changedStates.length === 0) return;
-
-      const mode = manual ? 'off' : antispillSettings.mode;
-
-      let totalClipped = 0;
-      let totalCut = 0;
-      let cutCount = 0;
-      let skippedCount = 0;
-      let mutatedAny = false;
-
-      for (const targetState of changedStates) {
-        if (!sameFrame()) return;
-        if (targetState.lock || targetState.hidden || targetState.outside) continue;
-        const fittedPoints = fit && fitHead(targetState, allStates);
-        if (fittedPoints) {
-          const prevPoints = [...targetState.points];
-          targetState.points = fittedPoints;
-          try { await targetState.save(); }
-          catch (err) { targetState.points = prevPoints; throw err; }
-          undoItems.push({ clientID: targetState.clientID, serverID: targetState.serverID, prevPoints });
-          lastCutUndo = { kind: 'live', frame: frameAtStart, items: undoItems, job: jobAtStart };
-          fitted++;
-          mutatedAny = true;
-        }
-        if (mode === 'off') continue;
-        const result = processLiveObjectStates(targetState, allStates, mode);
-        if (mode === 'clip_new' && result.targetModified) {
-          if (!result.newPoints) {
-            showAntispillToast(`🛡 Trùng hoàn toàn (${result.clippedPixels.toLocaleString()} px)`, 'warn', 2600);
-            continue;
-          }
-          undoItems.push({
-            clientID: targetState.clientID,
-            serverID: targetState.serverID,
-            prevPoints: [...targetState.points],
-          });
-          targetState.points = result.newPoints;
-          await targetState.save();
-          totalClipped += result.clippedPixels;
-          mutatedAny = true;
-          lastRealtimeAppliedSig = `${targetState.clientID}:${result.newPoints.length}`;
-        } else if (mode === 'cut_others') {
-          for (const c of result.cuts) {
-            undoItems.push({
-              clientID: c.state.clientID,
-              serverID: c.state.serverID,
-              prevPoints: c.prevPoints,
-            });
-            c.state.points = c.nextPoints;
-            await c.state.save();
-            totalCut += c.removedPixels;
-            cutCount += 1;
-            mutatedAny = true;
-          }
-          skippedCount += result.skipped.length;
-        }
-      }
-
-      if (mutatedAny) {
-        if (undoItems.length > 0) {
-          const frame = store.getState()?.annotation?.player?.frame?.number;
-          lastCutUndo = { kind: 'live', frame, items: undoItems };
-        }
-        if (!sameFrame()) return;
-        lastCutUndo = { kind: 'live', frame: frameAtStart, job: jobAtStart,
-          items: [...new Map([...undoItems].reverse().map(item => [item.clientID, item])).values()] };
-        await refreshCvatCanvasFromStore(store);
-        if (fitted) showAntispillToast(`Đã cắt ${fitted} mask head theo person.`, 'success');
-        else if (totalClipped > 0) {
-          showAntispillToast(`🛡 Tách biên: ${totalClipped.toLocaleString()} px`, 'success', 2400);
-        } else if (cutCount > 0) {
-          showAntispillToast(`✂ Cắt đè: ${totalCut.toLocaleString()} px (${cutCount} mask)`, 'warn', 2800);
-        }
-      } else if (manual) {
-        showAntispillToast('Không có đầu cần cắt hoặc chưa ghép được người rõ ràng.', 'info');
-      } else if (skippedCount > 0) {
-        showAntispillToast(`⚠ Bỏ qua ${skippedCount} mask (vượt ${antispillSettings.maxCutPercent}%)`, 'warn', 2600);
-      }
-    } catch (err) {
-      if (fit) showAntispillToast('Lỗi khi cắt đầu: ' + err.message, 'warn');
-      console.warn('[CVAT Anti-Spill] Lỗi xử lý realtime:', err);
-    } finally {
-      realtimeTrimRunning = false;
-    }
-  }
-
-  let watchedReduxStore = null;
-
-  function installReduxMaskFinishWatcher() {
-    const store = findCvatReduxStore();
-    if (!store || watchedReduxStore === store) return;
-    watchedReduxStore = store;
-    let prevFrame = store.getState()?.annotation?.player?.frame?.number;
-    let prevSnap = snapshotMaskStates(store.getState()?.annotation?.annotations?.states || []);
-
-    store.subscribe(() => {
-      const state = store.getState();
-      const frame = state?.annotation?.player?.frame?.number;
-      const allStates = state?.annotation?.annotations?.states || [];
-      if (frame !== prevFrame) {
-        prevFrame = frame;
-        prevSnap = snapshotMaskStates(allStates);
-        return;
-      }
-      if (realtimeTrimRunning || antispillSettings.mode === 'off') {
-        prevSnap = snapshotMaskStates(allStates);
-        return;
-      }
-      const nextSnap = snapshotMaskStates(allStates);
-      const changed = allStates.some(st => !st.hidden && nextSnap.has(st.clientID) &&
-        nextSnap.get(st.clientID) !== prevSnap.get(st.clientID));
-
-
-
-
-
-
-
-
-      if (changed) {
-        const snapBefore = prevSnap;
-        prevSnap = nextSnap;
-        void applyRealtimeAfterMaskFinish(snapBefore);
-      }
-    });
-  }
-
-  // Listen for CVAT mask finish button (✓) in capture phase
-  document.addEventListener('click', (event) => {
-    if (antispillSettings.mode === 'off' && !antispillSettings.fitHead) return;
-    if (!(event.target instanceof Element)) return;
-    const finishBtn = event.target.closest('.cvat-brush-tools-finish');
-    if (!finishBtn) return;
-    const store = findCvatReduxStore();
-    if (!store) return;
-    const beforeSnap = snapshotMaskStates(store.getState()?.annotation?.annotations?.states || []);
-    void applyRealtimeAfterMaskFinish(beforeSnap, true);
-  }, true);
-
-  window.addEventListener('keydown', (event) => {
-    if (antispillSettings.mode === 'off' && !antispillSettings.fitHead || event.repeat) return;
-    if (isEditing(event.target)) return;
-    if (event.code !== 'KeyN' && event.key?.toLowerCase() !== 'n') return;
-    const toolbox = [...document.querySelectorAll('.cvat-brush-tools-toolbox')].find(isVisible);
-    if (!toolbox) return;
-    const store = findCvatReduxStore();
-    if (!store) return;
-    const beforeSnap = snapshotMaskStates(store.getState()?.annotation?.annotations?.states || []);
-    void applyRealtimeAfterMaskFinish(beforeSnap, true);
-  }, true);
-
-  function saveAntispillSettings(next) {
-    antispillSettings = next;
-    try {
-      localStorage.setItem(ANTISPILL_STORAGE_KEY, JSON.stringify(next));
-    } catch { /* optional */ }
-    updateAntispillHeaderButton();
-  }
-
-  function parseCvatRouteIds() {
-    const m = location.pathname.match(/\/tasks\/(\d+)\/jobs\/(\d+)/);
-    if (m) return { taskId: Number(m[1]), jobId: Number(m[2]) };
-    const jm = location.pathname.match(/\/jobs\/(\d+)/);
-    if (jm) return { taskId: cachedTaskId, jobId: Number(jm[1]) };
-    return { taskId: null, jobId: null };
-  }
-
-  function matchAnnotationsPatchUrl(url) {
-    const s = String(url || '');
-    const jobMatch = s.match(/\/api\/jobs\/(\d+)\/annotations(?:\?|$)/);
-    if (!jobMatch) return null;
-    const actionMatch = s.match(/[?&]action=(create|update)\b/);
-    if (!actionMatch) return null;
-    return { jobId: Number(jobMatch[1]), action: actionMatch[1] };
-  }
-
-  function matchAnnotationsGetUrl(url) {
-    const s = String(url || '');
-    const m = s.match(/\/api\/jobs\/(\d+)\/annotations(?:\?|$)/);
-    return m ? Number(m[1]) : null;
-  }
-
-  function extractJsonPayloadFromXhr(xhr) {
-    try {
-      if (xhr.responseType === 'json') return xhr.response;
-      if (xhr.responseType === '' || xhr.responseType === 'text') {
-        const text = typeof xhr.responseText === 'string' ? xhr.responseText : '';
-        return text ? JSON.parse(text) : null;
-      }
-    } catch { /* ignore */ }
-    return null;
-  }
-
-  function getCookieValue(name) {
-    const m = document.cookie.match(new RegExp(`(?:^|;\\s*)${name}=([^;]*)`));
-    return m ? decodeURIComponent(m[1]) : '';
-  }
-
-  function getActiveFrameNumber() {
-    const input =
-      document.querySelector('.cvat-player-frame-selector input') ||
-      document.querySelector('input[aria-label*="frame" i]') ||
-      document.querySelector('.cvat-player-filename-wrapper input');
-    if (input) {
-      const val = parseInt(input.value, 10);
-      if (Number.isInteger(val) && val >= 0) return val;
-    }
-    return null;
-  }
-
-  function getCachedLabelName(labelId) {
-    return cachedLabelNameById.get(Number(labelId)) || `label_${labelId}`;
-  }
-
-  const PERSON_LABELS = new Set(['person', 'head']);
-  const VEHICLE_LABELS = new Set(['car', 'bus', 'truck', 'van', 'vehicle']);
-  const PERSON_IN_VEHICLE_MIN_RATIO = 0.25;
-
-  function isPersonVehiclePair(labelA, labelB) {
-    const a = String(labelA || '').trim().toLowerCase();
-    const b = String(labelB || '').trim().toLowerCase();
-    return (PERSON_LABELS.has(a) && VEHICLE_LABELS.has(b)) || (PERSON_LABELS.has(b) && VEHICLE_LABELS.has(a));
-  }
-
   function countMaskPixels(mask) {
     let count = 0;
     const d = mask.data;
@@ -687,60 +233,6 @@
       }
     }
     return overlap;
-  }
-
-  function shouldSkipAllowedOverlap(target, other, targetLabel, otherLabel) {
-    if (!isMaskOverlapAllowed(targetLabel, otherLabel)) return false;
-    if (!isPersonVehiclePair(targetLabel, otherLabel)) return true;
-    const personMask = PERSON_LABELS.has(String(targetLabel || '').trim().toLowerCase()) ? target : other;
-    const personPx = countMaskPixels(personMask);
-    if (personPx === 0) return true;
-    const overlapPx = countOverlapPixels(target, other);
-    return (overlapPx / personPx) >= PERSON_IN_VEHICLE_MIN_RATIO;
-  }
-
-  function isMaskOverlapAllowed(labelA, labelB, forceSameLabel = false) {
-    const a = String(labelA || '').trim().toLowerCase();
-    const b = String(labelB || '').trim().toLowerCase();
-    if (a === b && !forceSameLabel && !antispillSettings.applySameLabel) return true;
-    return antispillSettings.allowedPairs.includes(normalizeLabelPair(a, b));
-  }
-
-  function isCvatMaskShape(shape) {
-    return Boolean(
-      shape &&
-      shape.type === 'mask' &&
-      !shape.outside &&
-      Array.isArray(shape.points) &&
-      shape.points.length >= 5,
-    );
-  }
-
-  function decodeCvatMaskShape(shape) {
-    if (!isCvatMaskShape(shape)) return null;
-    const pts = shape.points;
-    const left = Math.round(pts[pts.length - 4]);
-    const top = Math.round(pts[pts.length - 3]);
-    const right = Math.round(pts[pts.length - 2]);
-    const bottom = Math.round(pts[pts.length - 1]);
-    const width = right - left + 1;
-    const height = bottom - top + 1;
-    const total = width * height;
-    if (width <= 0 || height <= 0 || total > ANTISPILL_MAX_MASK_PIXELS) return null;
-
-    const rle = pts.slice(0, -4);
-    const data = new Uint8Array(total);
-    let offset = 0;
-    let fg = false;
-    for (let i = 0; i < rle.length; i++) {
-      const run = Math.max(0, Math.floor(rle[i]));
-      const stop = Math.min(total, offset + run);
-      if (fg && stop > offset) data.fill(1, offset, stop);
-      offset = stop;
-      fg = !fg;
-      if (offset >= total) break;
-    }
-    return { left, top, right, bottom, width, height, data };
   }
 
   function encodeGridToCvatPoints(data, gridWidth, gridHeight, offsetLeft, offsetTop) {
@@ -785,109 +277,412 @@
     return [...rle, left, top, left + tightW - 1, top + tightH - 1];
   }
 
-  function maskBboxIntersects(a, b) {
-    return a.left <= b.right && a.right >= b.left && a.top <= b.bottom && a.bottom >= b.top;
+  const BACKGROUND_LABELS = new Set([
+    'ground', 'road', 'sidewalk', 'sky', 'building', 'structure',
+    'vegetation', 'terrain', 'wall', 'fence', 'background',
+  ]);
+
+  function getMaskKeepPriority(labelName) {
+    const l = String(labelName || '').trim().toLowerCase();
+    return BACKGROUND_LABELS.has(l) ? 1 : 0; // 0 = foreground (keep), 1 = background (cut)
+  }
+  function usableLabel(name) {
+    return !!name?.trim() && !/^(unknown|label[\s_#-]*\d+|unlabeled)$/i.test(name.trim());
   }
 
-  function processCvatMaskOverlap(targetShape, otherShapes, mode) {
-    const target = decodeCvatMaskShape(targetShape);
-    if (!target) return { clippedPixels: 0, newPoints: null, targetModified: false, cuts: [], skipped: [] };
+  function isMaskOverlapAllowed(a, b) {
+    if (!usableLabel(a) || !usableLabel(b)) return true;
+    const pair = normalizeLabelPair(a, b);
+    return pair === 'head|person' || antispillSettings.allowedPairs.includes(pair) ||
+      (!antispillSettings.applySameLabel && a.trim().toLowerCase() === b.trim().toLowerCase());
+  }
 
-    const targetLabel = getCachedLabelName(targetShape.label_id);
-    let clippedPixels = 0;
-    let targetModified = false;
-    const cuts = [];
-    const skipped = [];
+  function groupID(state) {
+    return Number(state.group?.id ?? state.group ?? 0) || 0;
+  }
 
-    for (let i = 0; i < otherShapes.length; i++) {
-      const otherShape = otherShapes[i];
-      if (!isCvatMaskShape(otherShape)) continue;
-      if (Number(otherShape.frame) !== Number(targetShape.frame)) continue;
-      if (targetShape.id != null && otherShape.id === targetShape.id) continue;
-      const otherLabel = getCachedLabelName(otherShape.label_id);
-      if (isMaskOverlapAllowed(targetLabel, otherLabel) && !isPersonVehiclePair(targetLabel, otherLabel)) continue;
+  function visibleMask(state) {
+    return state.shapeType === 'mask' && !state.hidden && !state.outside &&
+      Number.isInteger(state.clientID) && usableLabel(state.label?.name);
+  }
 
-      const other = decodeCvatMaskShape(otherShape);
-      if (!other || !maskBboxIntersects(target, other)) continue;
-      if (shouldSkipAllowedOverlap(target, other, targetLabel, otherLabel)) continue;
+  function readMask(state, points = state.points) {
+    if (!visibleMask(state)) return null;
+    const grid = decodeMaskFromPoints(points);
+    if (!grid) return null;
+    return { state, grid, name: state.label.name.trim().toLowerCase(), points };
+  }
 
-      const x1 = Math.max(target.left, other.left);
-      const y1 = Math.max(target.top, other.top);
-      const x2 = Math.min(target.right, other.right);
-      const y2 = Math.min(target.bottom, other.bottom);
-
-      if (mode === 'clip_new') {
-        for (let y = y1; y <= y2; y++) {
-          const tRow = (y - target.top) * target.width;
-          const oRow = (y - other.top) * other.width;
-          for (let x = x1; x <= x2; x++) {
-            const ti = tRow + (x - target.left);
-            const oi = oRow + (x - other.left);
-            if (target.data[ti] && other.data[oi]) {
-              target.data[ti] = 0;
-              clippedPixels += 1;
-              targetModified = true;
-            }
-          }
-        }
-      } else if (mode === 'cut_others') {
-        let origPx = 0;
-        let cutPx = 0;
-        for (let y = 0; y < other.height; y++) {
-          const row = y * other.width;
-          for (let x = 0; x < other.width; x++) {
-            if (other.data[row + x]) origPx += 1;
-          }
-        }
-        for (let y = y1; y <= y2; y++) {
-          const tRow = (y - target.top) * target.width;
-          const oRow = (y - other.top) * other.width;
-          for (let x = x1; x <= x2; x++) {
-            const ti = tRow + (x - target.left);
-            const oi = oRow + (x - other.left);
-            if (target.data[ti] && other.data[oi]) {
-              other.data[oi] = 0;
-              cutPx += 1;
-            }
-          }
-        }
-        if (cutPx === 0) continue;
-        const pct = origPx > 0 ? (cutPx / origPx) * 100 : 100;
-        if (cutPx >= origPx) {
-          skipped.push({ id: otherShape.id, label: otherLabel, reason: 'empty' });
-          continue;
-        }
-        if (pct > antispillSettings.maxCutPercent) {
-          skipped.push({ id: otherShape.id, label: otherLabel, reason: 'threshold', pct });
-          continue;
-        }
-        const nextPoints = encodeGridToCvatPoints(other.data, other.width, other.height, other.left, other.top);
-        if (!nextPoints) {
-          skipped.push({ id: otherShape.id, label: otherLabel, reason: 'empty' });
-          continue;
-        }
-        cuts.push({
-          original: { ...otherShape, points: [...otherShape.points] },
-          updated: { ...otherShape, points: nextPoints },
-          removedPixels: cutPx,
-          label: otherLabel,
-        });
+  function forOverlap(a, b, visit) {
+    const left = Math.max(a.left, b.left), right = Math.min(a.right, b.right);
+    const top = Math.max(a.top, b.top), bottom = Math.min(a.bottom, b.bottom);
+    for (let y = top; y <= bottom; y++) {
+      let i = (y - a.top) * a.width + left - a.left;
+      let j = (y - b.top) * b.width + left - b.left;
+      for (let x = left; x <= right; x++, i++, j++) {
+        if (a.data[i] && b.data[j]) visit(i, j);
       }
     }
-
-    const newPoints = targetModified
-      ? encodeGridToCvatPoints(target.data, target.width, target.height, target.left, target.top)
-      : null;
-
-    return { clippedPixels, newPoints, targetModified, cuts, skipped };
   }
 
+  function subtract(grid, cutter) {
+    forOverlap(grid, cutter, i => { grid.data[i] = 0; });
+  }
+
+  // A plan never writes to ObjectState. Check the combined loss against the original once.
+  function propose(plan, mask, next, originalSize) {
+    const kept = countMaskPixels(next);
+    const removed = originalSize - kept;
+    if (!removed) return false;
+    if (kept < 2 || removed * 100 > originalSize * antispillSettings.maxCutPercent) {
+      plan.warnings.push(mask.name + ' #' + mask.state.clientID + ' vượt giới hạn (' + removed + '/' + originalSize + ' px)');
+      return false;
+    }
+    const points = encodeGridToCvatPoints(next.data, next.width, next.height, next.left, next.top);
+    if (!points) return false;
+    plan.edits.push({ ...snapshot(mask.state), next: points, removed, originalSize });
+    return true;
+  }
+
+  function planHead(plan, head, people) {
+    const h = head.grid;
+    const size = countMaskPixels(h);
+    const group = groupID(head.state);
+    let best = null, score = 0, second = 0;
+    for (const person of people) {
+      if (person.name !== 'person' || (group && groupID(person.state) !== group)) continue;
+      const overlap = countOverlapPixels(h, person.grid);
+      if (overlap > score) {
+        second = score;
+        score = overlap;
+        best = person.grid;
+      } else second = Math.max(second, overlap);
+    }
+    if (!best || score === size || score * 2 < size) return;
+    if (score * 100 < size * 80 || second * 10 >= score * 9 || (score - second) * 100 < size * 15) {
+      plan.warnings.push('Kiểm tra head #' + head.state.clientID + ' (khớp ' + Math.round(score * 100 / size) + '%, ứng viên khác ' + Math.round(second * 100 / size) + '%)');
+      return;
+    }
+    const next = { ...h, data: new Uint8Array(h.data.length) };
+    forOverlap(h, best, i => { next.data[i] = 1; });
+    propose(plan, head, next, size);
+  }
+
+  function planEdit(states, state, previous) {
+    const plan = { edits: [], warnings: [] };
+    const active = readMask(state);
+    if (!active || state.lock) return plan;
+    const { mode, fitHead } = antispillSettings;
+    const fitting = fitHead && active.name === 'head';
+    if (!fitting && mode === 'off') return plan;
+    const peers = [];
+    for (const other of states) {
+      if (other.clientID === state.clientID || !visibleMask(other)) continue;
+      if (fitting ? other.label.name.trim().toLowerCase() !== 'person' :
+          isMaskOverlapAllowed(active.name, other.label.name)) continue;
+      if (mode === 'cut_others' && !fitting && other.lock) continue;
+      const points = other.points;
+      const g = active.grid;
+      if (!points || points.at(-4) > g.right || points.at(-3) > g.bottom ||
+          points.at(-2) < g.left || points.at(-1) < g.top) continue;
+      const peer = readMask(other, points);
+      if (peer) peers.push(peer);
+    }
+    // Use only newly added pixels as the cutter. An eraser never triggers a second cut.
+    const added = { ...active.grid, data: active.grid.data.slice() };
+    if (previous) {
+      const old = decodeMaskFromPoints(previous.points);
+      if (!old) return plan;
+      subtract(added, old);
+      if (!added.data.includes(1)) return plan;
+    }
+    if (fitting) {
+      planHead(plan, active, peers);
+    } else if (mode === 'clip_new') {
+      const next = active.grid;
+      const size = countMaskPixels(next);
+      for (const peer of peers) forOverlap(added, peer.grid, i => { next.data[i] = 0; });
+      propose(plan, active, next, size);
+    } else if (mode === 'cut_others') {
+      for (const peer of peers) {
+        const size = countMaskPixels(peer.grid);
+        subtract(peer.grid, added);
+        propose(plan, peer, peer.grid, size);
+      }
+    }
+    return plan;
+  }
+
+  function planFrame(states, headsOnly) {
+    const plan = { edits: [], warnings: [] };
+    const masks = [];
+    let pixels = 0;
+    for (const state of states) {
+      if (!visibleMask(state)) continue;
+      if (headsOnly && !['head', 'person'].includes(state.label.name.trim().toLowerCase())) continue;
+      const mask = readMask(state);
+      if (!mask) {
+        plan.warnings.push('Dữ liệu mask #' + state.clientID + ' không hợp lệ');
+        continue;
+      }
+      pixels += mask.grid.data.length;
+      if (pixels > 120_000_000) throw new Error('Frame quá lớn. Hãy chọn ít mask hơn.');
+      masks.push(mask);
+    }
+    if (headsOnly) {
+      const people = masks.filter(m => m.name === 'person');
+      for (const m of masks) if (m.name === 'head' && !m.state.lock) planHead(plan, m, people);
+      return plan;
+    }
+    masks.sort((a, b) => Number(!!b.state.lock) - Number(!!a.state.lock) ||
+      getMaskKeepPriority(a.name) - getMaskKeepPriority(b.name) ||
+      Number(a.state.serverID == null) - Number(b.state.serverID == null) ||
+      a.state.clientID - b.state.clientID);
+    // Higher-priority masks are finalized first. A rejected cut keeps the full original.
+    for (let i = 0; i < masks.length; i++) {
+      const target = masks[i];
+      if (target.state.lock) continue;
+      const next = { ...target.grid, data: target.grid.data.slice() };
+      for (let j = 0; j < i; j++) {
+        const other = masks[j];
+        if (!isMaskOverlapAllowed(target.name, other.name)) subtract(next, other.grid);
+      }
+      if (propose(plan, target, next, countMaskPixels(target.grid))) target.grid = next;
+    }
+    // Report suspect pairs without changing visibility or geometry.
+    for (const a of masks) {
+      if (a.name !== 'head' && a.name !== 'person') continue;
+      const size = countMaskPixels(a.grid);
+      for (const b of masks) {
+        if (!['car', 'bus', 'truck', 'van', 'vehicle'].includes(b.name)) continue;
+        const overlap = countOverlapPixels(a.grid, b.grid);
+        if (overlap > 0 && overlap < size * 0.85) {
+          plan.warnings.push('Kiểm tra ' + a.name + ' #' + a.state.clientID + ' và ' + b.name + ' #' + b.state.clientID);
+        }
+      }
+    }
+    return plan;
+  }
+
+  function snapshot(state) {
+    return {
+      clientID: state.clientID, serverID: state.serverID ?? null, labelID: state.label?.id,
+      name: state.label?.name, group: groupID(state), points: [...state.points],
+      locked: !!state.lock, hidden: !!state.hidden, outside: !!state.outside,
+    };
+  }
+
+  function sameIdentity(state, item) {
+    return !!state && state.shapeType === 'mask' && state.clientID === item.clientID &&
+      (state.serverID ?? null) === item.serverID && state.label?.id === item.labelID &&
+      state.label?.name === item.name && groupID(state) === item.group &&
+      !!state.lock === item.locked && !!state.hidden === item.hidden && !!state.outside === item.outside;
+  }
+
+  function samePoints(a, b) {
+    return Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]);
+  }
+
+  function context() {
+    const store = findCvatReduxStore();
+    const ann = store?.getState()?.annotation;
+    const job = ann?.job?.instance;
+    const frame = ann?.player?.frame?.number;
+    const jobID = Number(location.pathname.match(/\/jobs\/(\d+)/)?.[1]);
+    if (!job || ann?.job?.fetching || ann?.player?.frame?.fetching || !Number.isInteger(frame) || !Number.isInteger(jobID) || jobID !== Number(job.id) ||
+        !Array.isArray(ann.annotations?.states)) return null;
+    return { store, job, jobID, frame, filters: JSON.stringify(ann.annotations.filters || []), cfg: antispillSettings };
+  }
+
+  function currentStates(ctx) {
+    const now = context();
+    if (!now || now.store !== ctx.store || now.job !== ctx.job || now.frame !== ctx.frame ||
+        now.jobID !== ctx.jobID || now.filters !== ctx.filters || now.cfg !== ctx.cfg) {
+      throw new Error('Job, frame, bộ lọc hoặc quy tắc đã đổi.');
+    }
+    const states = ctx.store.getState().annotation.annotations.states.filter(s => s.shapeType === 'mask');
+    if (states.some(s => !Number.isInteger(s.clientID) || (s.frame != null && s.frame !== ctx.frame)) ||
+        new Set(states.map(s => s.clientID)).size !== states.length) throw new Error('Danh sách mask chưa ổn định.');
+    return states;
+  }
+
+  async function refresh(ctx) {
+    const { job, frame, store } = ctx;
+    currentStates(ctx);
+    const ann = store.getState().annotation.annotations;
+    const states = await job.annotations.get(frame, false, ann.filters || []);
+    let history;
+    try { history = await job.actions.get(); } catch { history = ann.history; }
+    currentStates(ctx);
+    const z = states.map(s => Number.isFinite(s.zOrder) ? s.zOrder : 0);
+    store.dispatch({
+      type: 'UPDATE_ANNOTATIONS_SUCCESS',
+      payload: { states, history, minZ: z.length ? Math.min(...z) : 0, maxZ: z.length ? Math.max(...z) : 0 },
+    });
+  }
+
+  function verifiedState(ctx, item, undo) {
+    const st = currentStates(ctx).find(s => s.clientID === item.clientID);
+    if (!sameIdentity(st, item) || st.lock || !visibleMask(st) ||
+        !samePoints(st.points, undo ? item.next : item.points)) {
+      throw new Error('Mask #' + item.clientID + ' đã đổi, bị khóa hoặc đang ẩn.');
+    }
+    return st;
+  }
+
+  async function writePlan(ctx, edits, undo) {
+    for (const item of edits) verifiedState(ctx, item, undo);
+    let completed = 0;
+    const history = undo ? lastCutUndo : { job: ctx.job, frame: ctx.frame, edits: [] };
+    try {
+      for (const item of edits) {
+        const st = verifiedState(ctx, item, undo);
+        const before = st.points;
+        const next = undo ? item.points : item.next;
+        st.points = [...next];
+        try { await st.save(); }
+        catch (err) {
+          if (samePoints(st.points, next)) st.points = before;
+          throw err;
+        }
+        completed++;
+        if (undo) history.edits.pop();
+        else history.edits.push(item);
+        lastCutUndo = history.edits.length ? history : null;
+      }
+    } catch (err) {
+      throw new Error('Đã lưu ' + completed + '/' + edits.length + ' mask. ' + err.message);
+    } finally {
+      if (completed) {
+        try {
+          await refresh(ctx);
+          if (completed === edits.length) {
+            for (const item of edits) verifiedState(ctx, item, !undo);
+          }
+        } catch (err) {
+          if (completed === edits.length) {
+            throw new Error('Đã gọi lưu ' + completed + ' mask nhưng chưa xác nhận được kết quả. Kiểm tra lại trước khi lưu job. ' + err.message);
+          }
+        }
+      }
+    }
+  }
+
+  async function runMaskAction(action, anchor = null) {
+    if (realtimeTrimRunning) {
+      showAntispillToast('Đang xử lý. Lần này không tự cắt.', 'warn');
+      return;
+    }
+    realtimeTrimRunning = true;
+    try {
+      const ctx = context();
+      if (!ctx) throw new Error('Không xác nhận được job CVAT. Không cắt mask.');
+      if (action === 'undo') {
+        if (!lastCutUndo) throw new Error('Không có lần cắt nào để hoàn tác.');
+        if (ctx.job !== lastCutUndo.job || ctx.frame !== lastCutUndo.frame)
+          throw new Error('Hãy quay lại đúng job và frame để hoàn tác.');
+        const edits = [...lastCutUndo.edits].reverse();
+        await writePlan(ctx, edits, true);
+        showAntispillToast('Đã hoàn tác ' + edits.length + ' mask.', 'success');
+        return;
+      }
+
+      let plan;
+      if (action === 'finish') {
+        // Only compare snapshots across an explicit brush finish, never on arbitrary Redux updates.
+        const before = new Map(currentStates(ctx).map(st => [st.clientID, snapshot(st)]));
+        const selected = ctx.store.getState().annotation.annotations.activatedStateID;
+        for (let attempt = 0; attempt < 12; attempt++) {
+          await wait(100);
+          if (anchor?.cancelled) return;
+          const states = currentStates(ctx);
+          const changed = [];
+          for (const st of states) {
+            const old = before.get(st.clientID);
+            if (old && !sameIdentity(st, old)) return;
+            if (!old || !samePoints(st.points, old.points)) changed.push(st);
+          }
+          if (!changed.length) continue;
+          if (changed.length !== 1) return;
+          const target = changed[0];
+          const old = before.get(target.clientID);
+          if (states.length !== before.size + (old ? 0 : 1) ||
+              (old && Number.isInteger(selected) && selected !== target.clientID) ||
+              (!old && target.serverID != null) || !visibleMask(target) || target.lock) return;
+          plan = planEdit(states, target, old);
+          break;
+        }
+        if (!plan) return;
+      } else {
+        plan = planFrame(currentStates(ctx), action === 'heads');
+      }
+      const { edits, warnings } = plan;
+      const details = warnings.slice(0, 5).join('\n') + (warnings.length > 5 ? '\n… và ' + (warnings.length - 5) + ' cảnh báo khác.' : '');
+      if (!edits.length) {
+        if (warnings.length || action !== 'finish') showAntispillToast(details || 'Không có mask phù hợp để cắt.', warnings.length ? 'warn' : 'info', 6000);
+        return;
+      }
+      const total = edits.reduce((n, e) => n + e.removed, 0);
+      if (action !== 'finish' || edits.length > 1 || edits.some(e => e.removed > e.originalSize * 0.4)) {
+        const summary = edits.slice(0, 12).map(e => e.name + ' #' + e.clientID + ' · bỏ ' + e.removed + '/' + e.originalSize + ' px');
+        if (edits.length > 12) summary.push('… và ' + (edits.length - 12) + ' mask khác.');
+        if (!window.confirm(['Job #' + ctx.jobID + ' · Frame ' + ctx.frame, ...summary, details,
+          'Cắt ' + total + ' px trên ' + edits.length + ' mask?'].filter(Boolean).join('\n'))) return;
+      }
+      await writePlan(ctx, edits, false);
+      showAntispillToast('Đã cắt ' + total + ' px trên ' + edits.length + ' mask.' + (details ? '\n' + details : ''), details ? 'warn' : 'success', 5200);
+    } catch (err) {
+      showAntispillToast('Dừng xử lý. ' + err.message, 'warn', 6000);
+    } finally {
+      realtimeTrimRunning = false;
+    }
+  }
+
+  let pendingFinish = null;
+  function cancelPendingFinish() {
+    if (pendingFinish) pendingFinish.cancelled = true;
+  }
+
+  function startFinish() {
+    if (antispillSettings.mode === 'off' && !antispillSettings.fitHead) return;
+    if (pendingFinish && !pendingFinish.cancelled) return;
+    const ticket = { cancelled: false };
+    pendingFinish = ticket;
+    void runMaskAction('finish', ticket).finally(() => {
+      if (pendingFinish === ticket) pendingFinish = null;
+    });
+  }
+
+  document.addEventListener('click', event => {
+    if (!(event.target instanceof Element)) return;
+    const btn = event.target.closest('.cvat-brush-tools-finish');
+    if (btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') startFinish();
+  }, true);
+
+  window.addEventListener('keydown', event => {
+    if (event.repeat || event.isComposing || isEditing(event.target)) return;
+    if ((event.ctrlKey || event.metaKey) && ['z', 'y', 's'].includes(event.key.toLowerCase())) cancelPendingFinish();
+    if (event.key === 'Escape') cancelPendingFinish();
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.code !== 'KeyN') return;
+    if ([...document.querySelectorAll('.cvat-brush-tools-toolbox')].some(isVisible)) startFinish();
+  }, true);
+  window.addEventListener('pointerdown', cancelPendingFinish, true);
+  const cleanCurrentFrameMasks = () => runMaskAction('clean');
+  const undoLastAntispillCut = () => runMaskAction('undo');
+
+  function saveAntispillSettings(next) {
+    antispillSettings = next;
+    try {
+      localStorage.setItem(ANTISPILL_STORAGE_KEY, JSON.stringify(next));
+    } catch { /* optional */ }
+    updateAntispillHeaderButton();
+  }
   function showAntispillToast(text, tone = 'info', duration = 3800) {
     let wrap = document.getElementById('cvat-antispill-toast-wrap');
     if (!wrap) {
       wrap = document.createElement('div');
       wrap.id = 'cvat-antispill-toast-wrap';
-      wrap.style.cssText = 'position:fixed;bottom:18px;right:18px;z-index:2147483646;display:flex;flex-direction:column;gap:6px;pointer-events:none;font:12.5px "Segoe UI",system-ui,sans-serif;';
+      wrap.style.cssText = 'white-space:pre-line;position:fixed;bottom:18px;right:18px;z-index:2147483646;display:flex;flex-direction:column;gap:6px;pointer-events:none;font:12.5px "Segoe UI",system-ui,sans-serif;';
       (document.body || document.documentElement).appendChild(wrap);
     }
     const el = document.createElement('div');
@@ -901,467 +696,13 @@
     wrap.appendChild(el);
     setTimeout(() => el.remove(), duration);
   }
-
-  function ingestCvatLabels(data) {
-    const list = Array.isArray(data) ? data : (data && Array.isArray(data.results) ? data.results : []);
-    for (const lbl of list) {
-      if (lbl && Number.isInteger(lbl.id) && typeof lbl.name === 'string') {
-        cachedLabelNameById.set(lbl.id, lbl.name);
-      }
-    }
-  }
-
-  function ingestCvatAnnotations(jobId, data) {
-    if (!data || !Array.isArray(data.shapes)) return;
-    if (jobId !== cachedJobId) {
-      cachedJobId = jobId;
-      cachedJobShapes.clear();
-    }
-    for (const shape of data.shapes) {
-      if (shape && Number.isInteger(shape.id)) {
-        cachedJobShapes.set(shape.id, shape);
-      }
-    }
-    shapesLoadedForJob = jobId;
-  }
-
-  const origNativeFetch = window.fetch.bind(window);
-
-  async function ensureAntispillData(jobId, taskId, force = false) {
-    if (isFetchingAntispillData) return;
-    isFetchingAntispillData = true;
-    try {
-      const headers = { Accept: 'application/vnd.cvat+json, application/json' };
-      let resolvedTaskId = taskId;
-      if (!resolvedTaskId && jobId) {
-        try {
-          const jr = await origNativeFetch(`/api/jobs/${jobId}`, { credentials: 'same-origin', headers });
-          if (jr.ok) {
-            const jdata = await jr.json();
-            if (Number.isInteger(jdata?.task_id)) {
-              resolvedTaskId = jdata.task_id;
-              cachedTaskId = resolvedTaskId;
-            }
-          }
-        } catch { /* ignore */ }
-      }
-      if ((force || cachedLabelNameById.size === 0) && resolvedTaskId) {
-        try {
-          const res = await origNativeFetch(`/api/labels?task_id=${resolvedTaskId}&page_size=1000`, { credentials: 'same-origin', headers });
-          if (res.ok) ingestCvatLabels(await res.json());
-        } catch { /* ignore */ }
-      }
-      if ((force || shapesLoadedForJob !== jobId) && jobId) {
-        try {
-          const res = await origNativeFetch(`/api/jobs/${jobId}/annotations`, { credentials: 'same-origin', headers });
-          if (res.ok) ingestCvatAnnotations(jobId, await res.json());
-        } catch { /* ignore */ }
-      }
-    } finally {
-      isFetchingAntispillData = false;
-    }
-  }
-
-  async function patchCvatJobShapes(jobId, shapes, action = 'update') {
-    if (!jobId || !shapes.length) return null;
-    isProcessingInternalPatch = true;
-    try {
-      const csrf = getCookieValue('csrftoken');
-      const res = await origNativeFetch(`/api/jobs/${jobId}/annotations?action=${action}`, {
-        method: 'PATCH',
-        credentials: 'same-origin',
-        headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/vnd.cvat+json, application/json',
-          ...(csrf ? { 'X-CSRFToken': csrf } : {}),
-        },
-        body: JSON.stringify({ shapes, tracks: [], tags: [] }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      if (Array.isArray(json?.shapes)) {
-        for (const s of json.shapes) {
-          if (Number.isInteger(s.id)) cachedJobShapes.set(s.id, s);
-        }
-      }
-      return json;
-    } finally {
-      isProcessingInternalPatch = false;
-    }
-  }
-
-  function transformOutgoingCvatAnnotations(jobId, bodyObj) {
-    if (antispillSettings.mode === 'off' || !bodyObj || !Array.isArray(bodyObj.shapes) || bodyObj.shapes.length === 0) {
-      return { modified: false, bodyObj };
-    }
-    const mode = antispillSettings.mode;
-    const hasMaskInBatch = bodyObj.shapes.some(isCvatMaskShape);
-    if (!hasMaskInBatch) return { modified: false, bodyObj };
-
-    if (cachedJobShapes.size === 0) {
-      console.warn('[CVAT Mask] Chưa có cache shapes của Job #' + jobId + '; đang tải nền.');
-      showAntispillToast('⚠ Đang tải cache mask…', 'warn', 2600);
-      void ensureAntispillData(jobId, cachedTaskId);
-      return { modified: false, bodyObj };
-    }
-
-    const allOtherShapes = [...cachedJobShapes.values()];
-    let totalClipped = 0;
-    let bodyModified = false;
-    const pendingCuts = [];
-    const totalSkipped = [];
-
-    for (let i = 0; i < bodyObj.shapes.length; i++) {
-      const shape = bodyObj.shapes[i];
-      if (!isCvatMaskShape(shape)) continue;
-      // Compare against both server-cached masks and earlier masks in the same save batch
-      const result = processCvatMaskOverlap(shape, allOtherShapes, mode);
-      if (mode === 'clip_new' && result.targetModified && result.newPoints) {
-        bodyObj.shapes[i] = { ...shape, points: result.newPoints };
-        totalClipped += result.clippedPixels;
-        bodyModified = true;
-      } else if (mode === 'cut_others') {
-        if (result.cuts.length > 0) pendingCuts.push(...result.cuts);
-        if (result.skipped.length > 0) totalSkipped.push(...result.skipped);
-      }
-      allOtherShapes.push(bodyObj.shapes[i]);
-    }
-
-    console.info('[CVAT Anti-Spill]', { jobId, mode, cachedShapes: cachedJobShapes.size, labels: cachedLabelNameById.size, totalClipped, cuts: pendingCuts.length, skipped: totalSkipped.length });
-
-    if (totalClipped > 0) {
-      showAntispillToast(`🛡 Tách biên: ${totalClipped.toLocaleString()} px`, 'success', 2600);
-    }
-    if (pendingCuts.length > 0) {
-      const dedup = new Map();
-      for (const c of pendingCuts) dedup.set(c.updated.id, c);
-      const uniqueCuts = [...dedup.values()];
-      setTimeout(async () => {
-        try {
-          lastCutUndo = { jobId, shapes: uniqueCuts.map((c) => c.original) };
-          await patchCvatJobShapes(jobId, uniqueCuts.map((c) => c.updated), 'update');
-          const totalPx = uniqueCuts.reduce((s, c) => s + c.removedPixels, 0);
-          showAntispillToast(
-            `✂ Cắt đè: ${totalPx.toLocaleString()} px (${uniqueCuts.length} mask) · F5 để làm mới`,
-            'warn',
-            3500,
-          );
-        } catch (err) {
-          showAntispillToast(`Lỗi cắt mask: ${err.message}`, 'warn');
-        }
-      }, 150);
-    } else if (totalSkipped.length > 0) {
-      showAntispillToast(`⚠ Bỏ qua ${totalSkipped.length} mask (vượt ${antispillSettings.maxCutPercent}%)`, 'warn');
-    }
-
-    return { modified: bodyModified, bodyObj };
-  }
-
-  function findSuspectPersonVehiclePairs(maskStates) {
-    const suspectClientIds = new Set();
-    let suspectPairCount = 0;
-    const decoded = maskStates.map((st) => ({
-      st,
-      label: st.label?.name || '',
-      mask: decodeMaskFromPoints(st.points),
-    }));
-    for (let i = 0; i < decoded.length; i++) {
-      const a = decoded[i];
-      if (!a.mask) continue;
-      for (let j = i + 1; j < decoded.length; j++) {
-        const b = decoded[j];
-        if (!b.mask || !isPersonVehiclePair(a.label, b.label)) continue;
-        if (!maskBboxIntersects(a.mask, b.mask)) continue;
-        const overlapPx = countOverlapPixels(a.mask, b.mask);
-        if (overlapPx <= 0) continue;
-        const personMask = PERSON_LABELS.has(a.label.trim().toLowerCase()) ? a.mask : b.mask;
-        const personPx = countMaskPixels(personMask);
-        if (personPx > 0 && (overlapPx / personPx) < 0.85) {
-          suspectClientIds.add(a.st.clientID);
-          suspectClientIds.add(b.st.clientID);
-          suspectPairCount++;
-        }
-      }
-    }
-    return { suspectClientIds, suspectPairCount };
-  }
-
-  const BACKGROUND_LABELS = new Set([
-    'ground', 'road', 'sidewalk', 'sky', 'building', 'structure',
-    'vegetation', 'terrain', 'wall', 'fence', 'background',
-  ]);
-
-  function getMaskKeepPriority(labelName) {
-    const l = String(labelName || '').trim().toLowerCase();
-    return BACKGROUND_LABELS.has(l) ? 1 : 0; // 0 = foreground (keep), 1 = background (cut)
-  }
-
-  async function cleanCurrentFrameMasks() {
-    // Prefer instant ZERO-F5 live Redux editing when available!
-    const store = findCvatReduxStore();
-    if (store) {
-      const rootState = store.getState();
-      const allStates = rootState?.annotation?.annotations?.states || [];
-      const frameNum = rootState?.annotation?.player?.frame?.number;
-      const maskStates = allStates.filter((s) => s.shapeType === 'mask' && !s.outside && !s.hidden);
-      if (maskStates.length < 2) {
-        showAntispillToast(`Frame ${frameNum ?? '?'} có ít hơn 2 mask hiển thị.`, 'info');
-        return;
-      }
-      const sorted = [...maskStates].sort((a, b) => {
-        const la = a.lock ? 0 : 1;
-        const lb = b.lock ? 0 : 1;
-        if (la !== lb) return la - lb;
-        const pa = getMaskKeepPriority(a.label?.name);
-        const pb = getMaskKeepPriority(b.label?.name);
-        if (pa !== pb) return pa - pb;
-        const sa = a.serverID != null ? 0 : 1;
-        const sb = b.serverID != null ? 0 : 1;
-        if (sa !== sb) return sa - sb;
-        return Number(a.clientID || 0) - Number(b.clientID || 0);
-      });
-      const updatedMap = new Map();
-      const originalsMap = new Map();
-      let totalRemoved = 0;
-
-      for (let i = 0; i < sorted.length; i++) {
-        const small = sorted[i];
-        const others = sorted.slice(i + 1);
-        const res = processLiveObjectStates(small, others, 'cut_others', { forceSameLabel: true });
-        for (const c of res.cuts) {
-          if (!originalsMap.has(c.state.clientID)) {
-            originalsMap.set(c.state.clientID, {
-              clientID: c.state.clientID,
-              serverID: c.state.serverID,
-              prevPoints: c.prevPoints,
-            });
-          }
-          c.state.points = c.nextPoints;
-          updatedMap.set(c.state.clientID, c.state);
-          totalRemoved += c.removedPixels;
-        }
-      }
-
-      const { suspectClientIds, suspectPairCount } = findSuspectPersonVehiclePairs(maskStates);
-
-      if (updatedMap.size === 0 && suspectClientIds.size === 0) {
-        showAntispillToast(`Frame ${frameNum ?? '?'} không có cặp mask nào vi phạm.`, 'success');
-        return;
-      }
-
-      try {
-        if (updatedMap.size > 0) {
-          lastCutUndo = { kind: 'live', frame: frameNum, items: [...originalsMap.values()] };
-          for (const st of updatedMap.values()) {
-            await st.save();
-          }
-        }
-        if (suspectClientIds.size > 0) {
-          for (const st of allStates) {
-            if (!suspectClientIds.has(st.clientID) && !st.hidden) {
-              st.hidden = true;
-              await st.save();
-            }
-          }
-        }
-        await refreshCvatCanvasFromStore(store);
-        if (suspectClientIds.size > 0) {
-          const cutPart = updatedMap.size > 0 ? `✓ Khử ${totalRemoved.toLocaleString()} px · ` : '';
-          showAntispillToast(`${cutPart}⚠ ${suspectPairCount} cặp người-xe cần kiểm tra`, 'warn', 4000);
-        } else {
-          showAntispillToast(`✓ Khử trùng: ${totalRemoved.toLocaleString()} px (${updatedMap.size} mask)`, 'success', 2600);
-        }
-        return;
-      } catch (err) {
-        console.warn('[CVAT Anti-Spill] Live clean failed, fallback to API:', err);
-      }
-    }
-
-    // Fallback: API mode when Redux store is unavailable
-    const { taskId, jobId } = parseCvatRouteIds();
-    if (!jobId) {
-      showAntispillToast('Hãy mở một Job CVAT trước.', 'warn');
-      return;
-    }
-    const frameNum = getActiveFrameNumber();
-    if (frameNum === null) {
-      showAntispillToast('Không xác định được số frame hiện tại.', 'warn');
-      return;
-    }
-    showAntispillToast(`Đang quét mask trên Frame ${frameNum}…`, 'info', 2000);
-    await ensureAntispillData(jobId, taskId);
-    const frameMasks = [...cachedJobShapes.values()].filter(
-      (s) => isCvatMaskShape(s) && Number(s.frame) === frameNum,
-    );
-    if (frameMasks.length < 2) {
-      showAntispillToast(`Frame ${frameNum} có ít hơn 2 mask.`, 'info');
-      return;
-    }
-    const sorted = [...frameMasks].sort((a, b) => {
-      const da = decodeCvatMaskShape(a);
-      const db = decodeCvatMaskShape(b);
-      return ((da ? da.width * da.height : 0) - (db ? db.width * db.height : 0));
-    });
-    const updates = new Map();
-    const originals = new Map();
-    let totalRemoved = 0;
-    for (let i = 0; i < sorted.length; i++) {
-      const small = sorted[i];
-      const others = sorted.slice(i + 1).map((s) => updates.get(s.id) || s);
-      const res = processCvatMaskOverlap(small, others, 'cut_others');
-      for (const c of res.cuts) {
-        if (!originals.has(c.original.id)) originals.set(c.original.id, c.original);
-        updates.set(c.updated.id, c.updated);
-        totalRemoved += c.removedPixels;
-      }
-    }
-    if (updates.size === 0) {
-      showAntispillToast(`Frame ${frameNum} không có cặp mask nào vi phạm quy tắc chồng lấn.`, 'success');
-      return;
-    }
-    try {
-      lastCutUndo = { kind: 'api', jobId, shapes: [...originals.values()] };
-      await patchCvatJobShapes(jobId, [...updates.values()], 'update');
-      showAntispillToast(`✓ Khử trùng: ${totalRemoved.toLocaleString()} px (${updates.size} mask) · F5 để vẽ lại`, 'success', 3500);
-    } catch (err) {
-      showAntispillToast(`Lỗi lưu khử đè: ${err.message}`, 'warn');
-    }
-  }
-
-  async function undoLastAntispillCut() {
-    if (!lastCutUndo) {
-      showAntispillToast('Không có lần cắt nào để hoàn tác.', 'info');
-      return;
-    }
-    if (lastCutUndo.kind === 'live' && Array.isArray(lastCutUndo.items) && lastCutUndo.items.length > 0) {
-      const store = findCvatReduxStore();
-      if (!store) return;
-        if (lastCutUndo.frame !== store.getState()?.annotation?.player?.frame?.number ||
-            (lastCutUndo.job && lastCutUndo.job !== store.getState()?.annotation?.job?.instance))
-          return showAntispillToast('Hãy quay lại đúng frame để hoàn tác.', 'warn');
-      if (store) {
-        try {
-          const allStates = store.getState()?.annotation?.annotations?.states || [];
-          const byClient = new Map(allStates.map((s) => [s.clientID, s]));
-          let restored = 0;
-          for (const item of lastCutUndo.items) {
-            const st = byClient.get(item.clientID);
-            if (!st) continue;
-            st.points = item.prevPoints;
-            await st.save();
-            restored += 1;
-          }
-          lastCutUndo = null;
-          await refreshCvatCanvasFromStore(store);
-          showAntispillToast(`↩ Đã hoàn tác ${restored} mask`, 'success', 2400);
-          return;
-        } catch (err) {
-          showAntispillToast(`Lỗi hoàn tác live: ${err.message}`, 'warn');
-          return;
-        }
-      }
-    }
-    if (!lastCutUndo.shapes?.length) {
-      showAntispillToast('Không có lần cắt nào để hoàn tác.', 'info');
-      return;
-    }
-    try {
-      await patchCvatJobShapes(lastCutUndo.jobId, lastCutUndo.shapes, 'update');
-      const count = lastCutUndo.shapes.length;
-      lastCutUndo = null;
-      showAntispillToast(`↩ Đã hoàn tác ${count} mask · F5 để làm mới`, 'success', 3200);
-    } catch (err) {
-      showAntispillToast(`Lỗi hoàn tác: ${err.message}`, 'warn');
-    }
-  }
-
-  // Hook BOTH fetch AND XMLHttpRequest (axios/CVAT 2.x) right at document-start
-  window.fetch = async function (input, init) {
-    const url = typeof input === 'string' ? input : (input?.url || '');
-    const method = (init?.method || input?.method || 'GET').toUpperCase();
-    const patchInfo = !isProcessingInternalPatch && method === 'PATCH' ? matchAnnotationsPatchUrl(url) : null;
-    if (patchInfo && typeof init?.body === 'string') {
-      try {
-        const bodyObj = JSON.parse(init.body);
-        const { modified, bodyObj: nextBody } = transformOutgoingCvatAnnotations(patchInfo.jobId, bodyObj);
-        if (modified) init = { ...init, body: JSON.stringify(nextBody) };
-      } catch { /* pass through */ }
-    }
-    const res = await origNativeFetch(input, init);
-    try {
-      if (res.ok && method === 'GET') {
-        if (/\/api\/labels(?:\?|$)/.test(url)) {
-          res.clone().json().then(ingestCvatLabels).catch(() => {});
-        } else if (/\/api\/tasks\/(\d+)(?:\?|$)/.test(url)) {
-          res.clone().json().then((d) => { if (d?.labels) ingestCvatLabels(d.labels); }).catch(() => {});
-        } else {
-          const getJobId = matchAnnotationsGetUrl(url);
-          if (getJobId) res.clone().json().then((d) => ingestCvatAnnotations(getJobId, d)).catch(() => {});
-        }
-      } else if (res.ok && method === 'PATCH' && /\/api\/jobs\/(\d+)\/annotations/.test(url)) {
-        res.clone().json().then((d) => {
-          if (Array.isArray(d?.shapes)) {
-            for (const s of d.shapes) if (Number.isInteger(s.id)) cachedJobShapes.set(s.id, s);
-          }
-        }).catch(() => {});
-      }
-    } catch { /* ignore */ }
-    return res;
-  };
-
-  const origXhrOpen = XMLHttpRequest.prototype.open;
-  const origXhrSend = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.open = function (method, url) {
-    this.__cvatAsMethod = String(method || 'GET').toUpperCase();
-    this.__cvatAsUrl = String(url || '');
-    return origXhrOpen.apply(this, arguments);
-  };
-  XMLHttpRequest.prototype.send = function (body) {
-    const method = this.__cvatAsMethod;
-    const url = this.__cvatAsUrl || '';
-    let nextBody = body;
-    if (!isProcessingInternalPatch && method === 'PATCH' && typeof body === 'string') {
-      const patchInfo = matchAnnotationsPatchUrl(url);
-      if (patchInfo) {
-        try {
-          const bodyObj = JSON.parse(body);
-          const result = transformOutgoingCvatAnnotations(patchInfo.jobId, bodyObj);
-          if (result.modified) nextBody = JSON.stringify(result.bodyObj);
-        } catch { /* pass through */ }
-      }
-    }
-    this.addEventListener('load', function () {
-      if (this.status < 200 || this.status >= 300) return;
-      const isLabels = method === 'GET' && /\/api\/labels(?:\?|$)/.test(url);
-      const isTask = method === 'GET' && /\/api\/tasks\/(\d+)(?:\?|$)/.test(url);
-      const getJobId = method === 'GET' ? matchAnnotationsGetUrl(url) : null;
-      const isAnnPatch = method === 'PATCH' && /\/api\/jobs\/(\d+)\/annotations/.test(url);
-      if (!isLabels && !isTask && !getJobId && !isAnnPatch) return;
-      const xhrRef = this;
-      // Defer JSON parsing so CVAT's own job load/render is never blocked.
-      setTimeout(() => {
-        const d = extractJsonPayloadFromXhr(xhrRef);
-        if (!d) return;
-        if (isLabels) ingestCvatLabels(d);
-        else if (isTask) {
-          if (d.labels) ingestCvatLabels(d.labels);
-        } else if (getJobId) {
-          ingestCvatAnnotations(getJobId, d);
-        } else if (isAnnPatch && Array.isArray(d.shapes)) {
-          for (const s of d.shapes) if (Number.isInteger(s.id)) cachedJobShapes.set(s.id, s);
-        }
-      }, 0);
-    });
-    return origXhrSend.call(this, nextBody);
-  };
-
   function updateAntispillHeaderButton() {
-    installReduxMaskFinishWatcher();
     const btn = document.getElementById('cvat-antispill-mode-button');
     if (!btn) return;
     // CRITICAL: skip DOM writes if mode is unchanged to prevent MutationObserver infinite loops!
-    if (btn.dataset.antispillMode === antispillSettings.mode) return;
-    btn.dataset.antispillMode = antispillSettings.mode;
+    const modeKey = antispillSettings.mode + ':' + antispillSettings.fitHead;
+    if (btn.dataset.antispillMode === modeKey) return;
+    btn.dataset.antispillMode = modeKey;
     const meta = ANTISPILL_MODE_META[antispillSettings.mode];
     const icon = btn.querySelector('[data-role="icon"]');
     const label = btn.querySelector('[data-role="label"]');
@@ -1370,7 +711,7 @@
       icon.style.color = meta.color;
     }
     if (label) {
-      if (label.textContent !== meta.short) label.textContent = meta.short;
+      label.textContent = meta.short + (antispillSettings.fitHead ? ' · Head' : '');
       label.style.color = meta.color;
     }
     btn.title = `Tách mask: ${meta.label} — Click đổi (Tách biên → Ghi đè → Tắt) · Alt+M · Chuột phải: Quy tắc`;
@@ -1393,14 +734,14 @@
     const rect = anchorEl.getBoundingClientRect();
     const pop = document.createElement('div');
     pop.id = 'cvat-antispill-popover';
-    pop.style.cssText = `position:fixed;top:${Math.round(rect.bottom + 6)}px;left:${Math.max(8, Math.min(window.innerWidth - 332, Math.round(rect.left - 120)))}px;z-index:2147483647;width:324px;background:#111827;border:1px solid #334155;border-radius:10px;padding:12px;color:#f1f5f9;font:12px "Segoe UI",system-ui,sans-serif;box-shadow:0 12px 32px rgba(0,0,0,0.5);display:flex;flex-direction:column;gap:9px;`;
+    pop.style.cssText = `position:fixed;top:${Math.round(rect.bottom + 6)}px;left:${Math.max(8, Math.min(window.innerWidth - 332, Math.round(rect.left - 120)))}px;z-index:2147483647;width:324px;max-height:78vh;overflow-y:auto;background:#111827;border:1px solid #334155;border-radius:10px;padding:12px;color:#f1f5f9;font:12px "Segoe UI",system-ui,sans-serif;box-shadow:0 12px 32px rgba(0,0,0,0.5);display:flex;flex-direction:column;gap:9px;`;
 
     const renderContent = () => {
       pop.replaceChildren();
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Quy tắc tách mask';
+      title.textContent = 'Quy tắc tách mask · 2.3.1';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -1426,13 +767,13 @@
 
       const fitBtn = cleanBtn.cloneNode(false);
       fitBtn.textContent = 'Cắt đầu theo người · frame này';
-      fitBtn.onclick = () => void applyRealtimeAfterMaskFinish(null, false, true);
+      fitBtn.onclick = () => void runMaskAction('heads');
       const fitLabel = document.createElement('label');
       const fitCheck = document.createElement('input');
       fitCheck.type = 'checkbox';
       fitCheck.checked = !!antispillSettings.fitHead;
       fitCheck.onchange = () => saveAntispillSettings({ ...antispillSettings, fitHead: fitCheck.checked });
-      fitLabel.append(fitCheck, ' Tự cắt head theo person khi nhấn ✓ hoặc N');
+      fitLabel.append(fitCheck, ' Tự cắt head khi nhấn ✓ hoặc N (độc lập với nút Tắt)');
       pop.append(fitBtn, fitLabel);
 
       const wlTitle = document.createElement('div');
@@ -1454,7 +795,7 @@
           saveAntispillSettings({ ...antispillSettings, allowedPairs: antispillSettings.allowedPairs.filter((p) => p !== pair) });
           renderContent();
         };
-        chip.appendChild(del);
+        if (pair !== 'head|person') chip.appendChild(del);
         chips.appendChild(chip);
       }
       pop.appendChild(chips);
@@ -1522,33 +863,11 @@
 
       const hint = document.createElement('div');
       hint.style.cssText = 'font-size:10.5px;color:#94a3b8;line-height:1.35;';
-      const ids = parseCvatRouteIds();
-      const store = findCvatReduxStore();
-      const liveStates = store?.getState()?.annotation?.annotations?.states;
-      const liveMasks = Array.isArray(liveStates) ? liveStates.filter((s) => s.shapeType === 'mask' && !s.outside).length : 0;
-      const frame = store?.getState()?.annotation?.player?.frame?.number ?? getActiveFrameNumber();
-      hint.textContent = store
-        ? `Realtime: ✅ BẬT · Job #${ids.jobId ?? '?'} · Frame ${frame ?? '?'} · ${liveMasks} mask live. Bấm ✓ khi vẽ xong là cắt ngay, không cần F5!`
-        : `Realtime: ⚠ Fallback API · Job #${ids.jobId ?? '?'} · Frame ${frame ?? '?'} · ${cachedJobShapes.size} shape · ${cachedLabelNameById.size} nhãn.`;
+      const ctx = context();
+      hint.textContent = ctx
+        ? 'Job #' + ctx.jobID + ' · Frame ' + ctx.frame + ' · Mỗi mask được giới hạn theo tổng pixel cắt trong một thao tác. Đầu phải khớp ≥80%, chênh ≥15 điểm %. Khử đè không ẩn đối tượng.'
+        : 'Không xác nhận được job. Tạm dừng cắt mask.';
       pop.appendChild(hint);
-
-      const syncRow = document.createElement('div');
-      syncRow.style.cssText = 'display:flex;gap:6px;';
-      const reloadBtn = document.createElement('button');
-      reloadBtn.type = 'button';
-      reloadBtn.textContent = 'Tải lại cache Job';
-      reloadBtn.style.cssText = 'flex:1;padding:4px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#93c5fd;font-size:11px;cursor:pointer;';
-      reloadBtn.onclick = async () => {
-        const route = parseCvatRouteIds();
-        if (!route.jobId) return;
-        reloadBtn.textContent = 'Đang tải…';
-        reloadBtn.disabled = true;
-        await ensureAntispillData(route.jobId, route.taskId, true);
-        renderContent();
-        showAntispillToast(`Đã tải cache: ${cachedJobShapes.size} shape, ${cachedLabelNameById.size} nhãn.`, 'success', 2600);
-      };
-      syncRow.appendChild(reloadBtn);
-      pop.appendChild(syncRow);
     };
 
     renderContent();
@@ -1584,7 +903,7 @@
   window.addEventListener('keydown', (event) => {
     setCopyMode(event.altKey || event.key === 'Alt');
     // Alt+M: đổi nhanh chế độ Chống tràn / Ghi đè / Tắt
-    if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'm' && !isEditing(event.target)) {
+    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.repeat && event.key.toLowerCase() === 'm' && !isEditing(event.target)) {
       event.preventDefault();
       event.stopImmediatePropagation();
       cycleAntispillMode();
@@ -2140,14 +1459,9 @@
       installSettingsButton();
       if (location.pathname !== lastPath) {
         lastPath = location.pathname;
-        const ids = parseCvatRouteIds();
-        if (ids.jobId !== cachedJobId) {
-          cachedJobId = ids.jobId;
-          cachedTaskId = ids.taskId;
-          cachedJobShapes.clear();
-          shapesLoadedForJob = null;
-        }
-        if (!ids.jobId && antispillPopoverEl) {
+        cancelPendingFinish();
+        lastCutUndo = null;
+        if (antispillPopoverEl) {
           antispillPopoverEl.remove();
           antispillPopoverEl = null;
         }

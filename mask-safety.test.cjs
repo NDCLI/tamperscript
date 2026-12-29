@@ -1,0 +1,173 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const { test } = require('node:test');
+
+const script = fs.readFileSync(require('node:path').join(__dirname, 'cvat-shortcuts.user.js'), 'utf8');
+const source = script.slice(0, script.indexOf('  // Chặn chọn chữ vô tình')) + `
+  cachedReduxStore = store;
+  globalThis.api = { planFrame, planEdit, runMaskAction, startFinish, cancelPendingFinish, snapshot,
+    isMaskOverlapAllowed, settings: antispillSettings };
+})();`;
+
+function load(saved) {
+  const location = { origin: 'https://app.cvat.ai', pathname: '/tasks/2/jobs/3' };
+  const messages = [];
+  const prompts = [];
+  const annotation = { annotations: { states: [] }, player: { frame: { number: 1 } }, job: {
+    instance: { id: 3, annotations: { get: async () => annotation.annotations.states }, actions: { get: async () => [] } },
+  }};
+  const sandbox = {
+    store: { getState: () => ({ annotation }), dispatch() {} }, location,
+    window: { addEventListener() {}, confirm(t) { prompts.push(t); return true; } },
+    document: { addEventListener() {}, getElementById: () => ({ appendChild(el) { messages.push(el.textContent); } }),
+      createElement: () => ({ style: {} }) },
+    localStorage: { getItem: () => JSON.stringify(saved || null) },
+    setTimeout(callback, ms) { if (ms === 100) queueMicrotask(callback); },
+  };
+  vm.runInNewContext(source, sandbox);
+  return { ...sandbox.api, annotation, messages, prompts, window: sandbox.window,
+    set(...states) { annotation.annotations.states = states; } };
+}
+
+let uid = 0;
+function mask(name, size, x = 0, opts = {}) {
+  const id = ++uid;
+  return { clientID: id, serverID: id, frame: 1, label: { name }, shapeType: 'mask',
+    points: [0, size, x, 0, x + size - 1, 0], saved: 0, async save() { this.saved++; }, ...opts };
+}
+
+test('never hooks network requests or observes arbitrary store changes', () => {
+  assert.doesNotMatch(script, /XMLHttpRequest|window\.fetch|\/annotations\?action|store\.subscribe\(/);
+  assert.doesNotMatch(script, /\.hidden\s*=(?!=)/);
+});
+
+test('mandatory head/person and vehicle defaults, stable saved pair deletions', () => {
+  const a = load();
+  for (const car of ['car', 'bus', 'van', 'truck', 'vehicle']) {
+    for (const label of ['head', 'person', 'licenseplate']) assert.ok(a.isMaskOverlapAllowed(label, car));
+  }
+  assert.ok(a.isMaskOverlapAllowed('motorbike', 'Head'));
+  assert.ok(a.isMaskOverlapAllowed('head', 'bicycle'));
+  assert.ok(load({ allowedPairs: [] }).isMaskOverlapAllowed('person', 'bus'));
+  const b = load({ allowedPairs: [], rulesVersion: 2 });
+  assert.ok(b.isMaskOverlapAllowed('Head', 'person'));
+  assert.equal(b.isMaskOverlapAllowed('bus', 'person'), false);
+  assert.equal(a.planEdit([mask('car', 24)], mask('person', 100)).edits.length, 0);
+});
+
+test('99%, 100% and combined 64% cuts are rejected before any save', () => {
+  const a = load();
+  const road = mask('road', 100);
+  for (const n of [99, 100]) assert.equal(a.planEdit([mask('car', n)], road).edits.length, 0);
+  const cars = [mask('car', 40), mask('car', 24, 40)];
+  assert.equal(a.planEdit(cars, road).edits.length, 0);
+  assert.equal(a.planFrame([...cars, road], false).edits.length, 0);
+  assert.equal(a.planEdit([cars[0]], road).edits[0].removed, 40);
+  assert.equal(road.points[1], 100);
+});
+
+test('a reused mask only cuts with added pixels, never on pure erase', () => {
+  const a = load();
+  const car = mask('car', 30);
+  const old = a.snapshot(car);
+  car.points = mask('car', 33).points;
+  const road = mask('road', 100);
+  assert.equal(a.planEdit([road], car, old).edits[0].removed, 3);
+  a.settings.mode = 'cut_others';
+  assert.equal(a.planEdit([road], car, old).edits[0].removed, 3);
+  car.points = mask('car', 29).points;
+  assert.equal(a.planEdit([road], car, old).edits.length, 0);
+});
+
+test('does not overwrite hidden, locked, outside, missing-label or malformed masks', () => {
+  const a = load({ mode: 'cut_others' });
+  for (const opts of [{ lock: true }, { hidden: true }, { outside: true }, { label: {} },
+    { label: { name: 'label_10' } }, { points: [0, 80, 0, 0, 99, 0] }]) {
+    assert.equal(a.planEdit([mask('road', 100, 0, opts)], mask('car', 30)).edits.length, 0);
+  }
+});
+
+test('head requires 80%, a clear lead and matching group; never applies a second pass', () => {
+  const a = load({ fitHead: true });
+  const head = mask('head', 100);
+  for (const peers of [[mask('person', 55), mask('person', 45, 55)], [mask('person', 79)],
+    [mask('person', 90), mask('person', 82)], [mask('person', 90, 0, { hidden: true })]]) {
+    assert.equal(a.planEdit(peers, head).edits.length, 0);
+  }
+  const body = mask('person', 80, 20);
+  const edits = a.planEdit([body, mask('road', 10, 20)], head).edits;
+  assert.equal(edits.length, 1);
+  assert.deepEqual([...edits[0].next], [0, 80, 20, 0, 99, 0]);
+  a.settings.maxCutPercent = 10;
+  assert.equal(a.planEdit([body], head).edits.length, 0);
+  a.settings.maxCutPercent = 40;
+  head.group = { id: 2 };
+  assert.equal(a.planEdit([body], head).edits.length, 0);
+});
+
+test('manual preview, cancellation, undo and no automatic hiding', async () => {
+  const a = load();
+  const road = mask('road', 100);
+  const locked = mask('head', 10, 200, { lock: true });
+  a.set(road, mask('car', 25), mask('person', 100, 10), locked);
+  const confirm = a.window.confirm;
+  a.window.confirm = () => false;
+  await a.runMaskAction('clean');
+  assert.equal(road.saved, 0);
+  a.set(road, mask('car', 25), locked);
+  a.window.confirm = confirm;
+  await a.runMaskAction('clean');
+  assert.match(a.prompts[0], /25\/100/);
+  assert.equal(road.points[1], 75);
+  await a.runMaskAction('undo');
+  assert.equal(road.points[1], 100);
+  assert.equal(road.saved, 2);
+  assert.equal(locked.hidden, undefined);
+});
+
+test('refuses stale undo after frame, job, ID, lock or geometry changes', async () => {
+  for (const change of [
+    a => a.annotation.player.frame.number++,
+    a => { a.annotation.job.instance = { ...a.annotation.job.instance }; },
+    (_, road) => road.serverID++,
+    (_, road) => { road.lock = true; },
+    (_, road) => { road.points = mask('road', 12).points; },
+  ]) {
+    const a = load();
+    const road = mask('road', 100);
+    a.set(road, mask('car', 30));
+    await a.runMaskAction('clean');
+    change(a, road);
+    await a.runMaskAction('undo');
+    assert.equal(road.saved, 1);
+  }
+});
+
+test('partial failure only records completed saves for undo', async () => {
+  const a = load();
+  const first = mask('road', 100);
+  const bad = mask('road', 100, 0, { async save() { throw new Error('failed'); } });
+  a.set(first, bad, mask('car', 30));
+  await a.runMaskAction('clean');
+  assert.equal(first.points[1], 70);
+  assert.equal(bad.points[1], 100);
+  await a.runMaskAction('undo');
+  assert.equal(first.points[1], 100);
+});
+
+test('finish handles one new mask and aborts if canceled or multiple masks change', async () => {
+  for (const mode of ['single', 'many', 'cancel']) {
+    const a = load();
+    const car = mask('car', 20);
+    const road = mask('road', 100, 0, { serverID: undefined });
+    a.set(car);
+    const ticket = { cancelled: false };
+    const result = a.runMaskAction('finish', ticket);
+    a.set(car, road);
+    if (mode === 'many') a.set(car, road, mask('house', 40));
+    if (mode === 'cancel') ticket.cancelled = true;
+    await result;
+    assert.equal(road.saved, mode === 'single' ? 1 : 0);
+  }
+});
