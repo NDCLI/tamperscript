@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.2
+// @version      2.3.3
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -42,10 +42,20 @@
   const ANTISPILL_STORAGE_KEY = 'cvat-tools-antispill-settings-v1';
   const ANTISPILL_MAX_MASK_PIXELS = 40_000_000;
   const ANTISPILL_MODE_ORDER = ['clip_new', 'cut_others', 'off'];
+  const HEAD_HINT = 'Tự động loại bỏ phần mask đầu nằm ngoài đường viền người.';
   const ANTISPILL_MODE_META = {
-    clip_new: { icon: '🛡', label: 'Tách biên (giữ mask cũ)', short: 'Giữ mask cũ', color: '#08785a' },
-    cut_others: { icon: '✂', label: 'Ghi đè (giữ mask mới)', short: 'Giữ mask mới', color: '#a64b00' },
-    off: { icon: '○', label: 'Tắt', short: 'Tắt', color: '#596579' },
+    clip_new: {
+      icon: '🛡', label: 'Tách biên', color: '#08785a',
+      hint: 'Tự động loại bỏ phần vẽ chồng lên mask hiện có.',
+    },
+    cut_others: {
+      icon: '✂', label: 'Ghi đè', color: '#a64b00',
+      hint: 'Ưu tiên vùng vừa vẽ và cắt phần giao trên mask cũ.',
+    },
+    off: {
+      icon: '⏻', label: 'Vẽ tự do', color: '#596579',
+      hint: 'Cho phép các mask chồng lấn mà không tự động tách biên.',
+    },
   };
   const EXTRA_PAIRS = [
     'bus|person', 'person|truck', 'person|van',
@@ -708,10 +718,14 @@
     const head = antispillSettings.fitHead;
     btn.querySelector('svg path').setAttribute('d', HEADER_ICONS[mode]);
     btn.querySelector('[data-role="head"]').toggleAttribute('hidden', !head);
-    btn.querySelector('[data-role="label"]').textContent = meta.short;
+    btn.querySelector('[data-role="label"]').textContent = meta.label;
     btn.style.setProperty('--shortcut-ink', meta.color);
-    btn.setAttribute('aria-label', meta.short + (head ? ' · Tự cắt Head đang bật' : ''));
-    btn.title = `Tách mask: ${meta.label} — Click đổi (Tách biên → Ghi đè → Tắt) · Alt+M · Chuột phải: Quy tắc`;
+    btn.setAttribute('aria-label', meta.label + (head ? ' · Khớp đầu đang bật' : ''));
+    btn.title = [
+      meta.label + ' — ' + meta.hint,
+      head ? 'Khớp đầu — ' + HEAD_HINT : '',
+      'Nhấp hoặc nhấn Alt+M để đổi chế độ. Nhấp chuột phải để mở thiết lập xử lý mask.',
+    ].filter(Boolean).join('\n');
   }
 
   function cycleAntispillMode() {
@@ -738,7 +752,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Quy tắc tách mask · 2.3.2';
+      title.textContent = 'Thiết lập xử lý mask · 2.3.3';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -751,26 +765,30 @@
       actions.style.cssText = 'display:flex;gap:6px;';
       const cleanBtn = document.createElement('button');
       cleanBtn.type = 'button';
-      cleanBtn.textContent = 'Khử đè frame này';
+      cleanBtn.textContent = 'Xử lý chồng lấn';
+      cleanBtn.title = 'Xem trước và xử lý phần chồng lấn giữa các mask đang hiển thị trong frame này.';
       cleanBtn.style.cssText = 'flex:1;padding:6px 8px;border-radius:6px;border:1px solid #10b981;background:#065f46;color:#ecfdf5;font-size:11.5px;font-weight:600;cursor:pointer;';
       cleanBtn.onclick = () => void cleanCurrentFrameMasks();
       const undoBtn = document.createElement('button');
       undoBtn.type = 'button';
-      undoBtn.textContent = 'Hoàn tác cắt';
+      undoBtn.textContent = 'Hoàn tác';
       undoBtn.style.cssText = 'padding:6px 8px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#e2e8f0;font-size:11.5px;font-weight:600;cursor:pointer;';
+      undoBtn.title = 'Khôi phục các mask đã thay đổi trong lần cắt gần nhất trên frame này.';
       undoBtn.onclick = () => void undoLastAntispillCut();
       actions.append(cleanBtn, undoBtn);
       pop.appendChild(actions);
 
       const fitBtn = cleanBtn.cloneNode(false);
-      fitBtn.textContent = 'Cắt đầu theo người · frame này';
+      fitBtn.textContent = 'Căn chỉnh mask đầu';
+      fitBtn.title = 'Xem trước và căn chỉnh các mask đầu theo đường viền người trong frame này.';
       fitBtn.onclick = () => void runMaskAction('heads');
       const fitLabel = document.createElement('label');
       const fitCheck = document.createElement('input');
       fitCheck.type = 'checkbox';
       fitCheck.checked = !!antispillSettings.fitHead;
       fitCheck.onchange = () => saveAntispillSettings({ ...antispillSettings, fitHead: fitCheck.checked });
-      fitLabel.append(fitCheck, ' Tự cắt head khi nhấn ✓ hoặc N (độc lập với nút Tắt)');
+      fitLabel.title = HEAD_HINT;
+      fitLabel.append(fitCheck, ' Khớp đầu khi nhấn ✓ hoặc N, kể cả khi Vẽ tự do');
       pop.append(fitBtn, fitLabel);
 
       const wlTitle = document.createElement('div');
@@ -862,7 +880,7 @@
       hint.style.cssText = 'font-size:10.5px;color:#94a3b8;line-height:1.35;';
       const ctx = context();
       hint.textContent = ctx
-        ? 'Job #' + ctx.jobID + ' · Frame ' + ctx.frame + ' · Mỗi mask được giới hạn theo tổng pixel cắt trong một thao tác. Đầu phải khớp ≥80%, chênh ≥15 điểm %. Khử đè không ẩn đối tượng.'
+        ? 'Job #' + ctx.jobID + ' · Frame ' + ctx.frame + ' · Mỗi mask được giới hạn theo tổng pixel cắt trong một thao tác. Đầu phải khớp ≥80%, chênh ≥15 điểm %. Các đối tượng vẫn hiển thị sau khi xử lý.'
         : 'Không xác nhận được job. Tạm dừng cắt mask.';
       pop.appendChild(hint);
     };
@@ -925,7 +943,7 @@
 
   window.addEventListener('keydown', (event) => {
     setCopyMode(event.altKey || event.key === 'Alt');
-    // Alt+M: đổi nhanh chế độ Chống tràn / Ghi đè / Tắt
+    // Alt+M: đổi nhanh chế độ Tách biên / Ghi đè / Vẽ tự do
     if (event.altKey && !event.ctrlKey && !event.metaKey && !event.repeat && event.key.toLowerCase() === 'm' && !isEditing(event.target)) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -1300,7 +1318,7 @@
     ['polygon-minus', 'Polygon — bớt vùng', 'R'],
     ['form', 'Đổi Circle / Square', 'Alt+Q'],
     ['rectangle', 'Draw rectangle', ''],
-    ['clean-frame', 'Khử đè frame này', ''],
+    ['clean-frame', 'Xử lý chồng lấn', ''],
   ];
   const maskDefaults = Object.fromEntries(maskActions.map(([id, , key]) => [id, key]));
   let maskSettings = { ...maskDefaults };
@@ -1370,7 +1388,7 @@
     function render() {
       table.replaceChildren();
       const maskTitle = document.createElement('h3'); maskTitle.textContent = 'Edit mask / DPM'; maskTitle.style.cssText = 'font-size:16px;margin:18px 0 8px'; table.appendChild(maskTitle);
-      const note = document.createElement('p'); note.textContent = 'Các phím mask dùng khi thanh mask mở. Draw rectangle dùng trong màn hình annotation. Gán bằng bàn phím; xóa bằng Backspace/Delete. Chế độ tách mask: Alt+M hoặc nút trên thanh công cụ ngang.'; note.className = 'shortcut-help'; table.appendChild(note);
+      const note = document.createElement('p'); note.textContent = 'Các phím mask dùng khi thanh mask mở. Draw rectangle dùng trong màn hình annotation. Gán bằng bàn phím; xóa bằng Backspace/Delete. Nhấn Alt+M hoặc nhấp vào nút trên thanh công cụ để đổi chế độ xử lý mask.'; note.className = 'shortcut-help'; table.appendChild(note);
       for (const [id, label] of maskActions) {
         const line = document.createElement('div'); line.className = 'shortcut-row'; line.style.gridTemplateColumns = '1fr 160px';
         const text = document.createElement('span'); text.textContent = label;
@@ -1398,7 +1416,7 @@
     function button(text, action, className = '') { const b = document.createElement('button'); b.type = 'button'; b.textContent = text; b.className = className; b.onclick = action; footer.appendChild(b); }
     button('Thêm dòng', () => { rows.push({ shortcut:'', type:'name', value:'' }); render(); });
     button('Mặc định', () => { rows = defaults.map(x => ({ ...x })); maskDraft = { ...maskDefaults }; message.textContent = ''; render(); });
-    button('Quy tắc tách mask', () => {
+    button('Thiết lập xử lý mask', () => {
       const anchor = document.getElementById('cvat-antispill-mode-button') || box;
       overlay.remove();
       toggleAntispillPopover(anchor);
@@ -1450,7 +1468,8 @@
     if (id === 'cvat-antispill-mode-button') {
       const badge = document.createElement('span');
       badge.dataset.role = 'head';
-      badge.textContent = 'Head';
+      badge.textContent = 'Khớp đầu';
+      badge.title = HEAD_HINT;
       badge.setAttribute('hidden', '');
       top.append(badge);
     }
@@ -1465,7 +1484,7 @@
     const fullscreen = document.querySelector('.cvat-annotation-header-fullscreen-button');
     if (!fullscreen || !fullscreen.parentElement) return;
 
-    // Nút chuyển chế độ Chống tràn / Ghi đè / Tắt ngay trên thanh công cụ ngang CVAT
+    // Nút chuyển chế độ Tách biên / Ghi đè / Vẽ tự do ngay trên thanh công cụ ngang CVAT
     let modeButton = document.getElementById('cvat-antispill-mode-button');
     if (!modeButton) {
       modeButton = makeHeaderButton('cvat-antispill-mode-button', '', antispillSettings.mode);
