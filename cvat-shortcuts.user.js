@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.1
+// @version      2.3.2
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -43,9 +43,9 @@
   const ANTISPILL_MAX_MASK_PIXELS = 40_000_000;
   const ANTISPILL_MODE_ORDER = ['clip_new', 'cut_others', 'off'];
   const ANTISPILL_MODE_META = {
-    clip_new: { icon: '🛡', label: 'Tách biên (giữ mask cũ)', short: 'Giữ mask cũ', color: '#10b981' },
-    cut_others: { icon: '✂', label: 'Ghi đè (giữ mask mới)', short: 'Giữ mask mới', color: '#f59e0b' },
-    off: { icon: '○', label: 'Tắt', short: 'Tắt', color: '#94a3b8' },
+    clip_new: { icon: '🛡', label: 'Tách biên (giữ mask cũ)', short: 'Giữ mask cũ', color: '#08785a' },
+    cut_others: { icon: '✂', label: 'Ghi đè (giữ mask mới)', short: 'Giữ mask mới', color: '#a64b00' },
+    off: { icon: '○', label: 'Tắt', short: 'Tắt', color: '#596579' },
   };
   const EXTRA_PAIRS = [
     'bus|person', 'person|truck', 'person|van',
@@ -704,16 +704,13 @@
     if (btn.dataset.antispillMode === modeKey) return;
     btn.dataset.antispillMode = modeKey;
     const meta = ANTISPILL_MODE_META[antispillSettings.mode];
-    const icon = btn.querySelector('[data-role="icon"]');
-    const label = btn.querySelector('[data-role="label"]');
-    if (icon) {
-      if (icon.textContent !== meta.icon) icon.textContent = meta.icon;
-      icon.style.color = meta.color;
-    }
-    if (label) {
-      label.textContent = meta.short + (antispillSettings.fitHead ? ' · Head' : '');
-      label.style.color = meta.color;
-    }
+    const mode = antispillSettings.mode;
+    const head = antispillSettings.fitHead;
+    btn.querySelector('svg path').setAttribute('d', HEADER_ICONS[mode]);
+    btn.querySelector('[data-role="head"]').toggleAttribute('hidden', !head);
+    btn.querySelector('[data-role="label"]').textContent = meta.short;
+    btn.style.setProperty('--shortcut-ink', meta.color);
+    btn.setAttribute('aria-label', meta.short + (head ? ' · Tự cắt Head đang bật' : ''));
     btn.title = `Tách mask: ${meta.label} — Click đổi (Tách biên → Ghi đè → Tắt) · Alt+M · Chuột phải: Quy tắc`;
   }
 
@@ -741,7 +738,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Quy tắc tách mask · 2.3.1';
+      title.textContent = 'Quy tắc tách mask · 2.3.2';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -884,6 +881,32 @@
   function installSelectionGuard() {
     const style = document.createElement('style');
     style.textContent = `
+      button.cvat-shortcuts-toolbar-item {
+        box-sizing: border-box; display: inline-flex; flex: 0 0 auto; flex-direction: column;
+        align-items: center; justify-content: center; align-self: center; gap: 2px;
+        width: max-content; min-width: max-content; max-width: none; height: 44px;
+        margin: 0 2px; padding: 2px 7px; white-space: nowrap; text-align: center;
+        font: 600 12px/16px "Segoe UI", Arial, sans-serif; letter-spacing: normal;
+        background: transparent; border: 1px solid transparent; border-radius: 5px;
+        color: var(--shortcut-ink, inherit); cursor: pointer;
+      }
+      button.cvat-shortcuts-toolbar-item [data-role="icon"] {
+        display: inline-flex; align-items: center; gap: 4px; height: 19px; flex: none;
+      }
+      button.cvat-shortcuts-toolbar-item svg { display: block; width: 19px; height: 19px; flex: none; }
+      button.cvat-shortcuts-toolbar-item [data-role="label"] {
+        flex: none; white-space: nowrap; font: inherit; width: max-content; margin: 0;
+      }
+      button.cvat-shortcuts-toolbar-item [data-role="head"] {
+        font: 600 10px/14px "Segoe UI", Arial, sans-serif; padding: 0 4px; border-radius: 4px;
+        background: color-mix(in srgb, currentColor 12%, transparent);
+      }
+      button.cvat-shortcuts-toolbar-item [hidden] { display: none; }
+      button.cvat-shortcuts-toolbar-item:hover {
+        background: color-mix(in srgb, currentColor 8%, transparent);
+        border-color: color-mix(in srgb, currentColor 20%, transparent);
+      }
+      button.cvat-shortcuts-toolbar-item:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
       html:not(.${COPY_MODE_CLASS}), html:not(.${COPY_MODE_CLASS}) * {
         -webkit-user-select: none !important;
         user-select: none !important;
@@ -1399,6 +1422,45 @@
     document.body.appendChild(overlay); render();
   }
 
+  const HEADER_ICONS = {
+    clip_new: 'M12 2 3.5 5v6c0 5.1 3.6 9.1 8.5 11 4.9-1.9 8.5-5.9 8.5-11V5Z M8 11.8l2.8 2.8L16.5 9',
+    cut_others: 'M9 6a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0 M8.3 8 21 20 M8.3 16 21 4',
+    off: 'M12 2v9 M6.5 5.5a9 9 0 1 0 11 0',
+    keyboard: 'M4 4.5h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-11a2 2 0 0 1 2-2Z M6 9h.2 M10 9h.2 M14 9h.2 M18 9h.2 M6 12h.2 M10 12h.2 M14 12h.2 M18 12h.2 M8 15.5h8',
+  };
+
+  function makeHeaderButton(id, labelText, iconName) {
+    const button = document.createElement('button');
+    button.id = id;
+    button.type = 'button';
+    // The native CVAT header button has a fixed square width and wraps long labels.
+    button.className = 'cvat-shortcuts-toolbar-item';
+    const top = document.createElement('span');
+    top.dataset.role = 'icon';
+    const ns = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(ns, 'svg');
+    for (const [name, value] of Object.entries({
+      viewBox: '0 0 24 24', width: 19, height: 19, fill: 'none', stroke: 'currentColor',
+      'stroke-width': 1.9, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true',
+    })) svg.setAttribute(name, value);
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', HEADER_ICONS[iconName]);
+    svg.append(path);
+    top.append(svg);
+    if (id === 'cvat-antispill-mode-button') {
+      const badge = document.createElement('span');
+      badge.dataset.role = 'head';
+      badge.textContent = 'Head';
+      badge.setAttribute('hidden', '');
+      top.append(badge);
+    }
+    const label = document.createElement('span');
+    label.dataset.role = 'label';
+    label.textContent = labelText;
+    button.append(top, label);
+    return button;
+  }
+
   function installSettingsButton() {
     const fullscreen = document.querySelector('.cvat-annotation-header-fullscreen-button');
     if (!fullscreen || !fullscreen.parentElement) return;
@@ -1406,17 +1468,7 @@
     // Nút chuyển chế độ Chống tràn / Ghi đè / Tắt ngay trên thanh công cụ ngang CVAT
     let modeButton = document.getElementById('cvat-antispill-mode-button');
     if (!modeButton) {
-      modeButton = document.createElement('button');
-      modeButton.id = 'cvat-antispill-mode-button';
-      modeButton.type = 'button';
-      modeButton.className = 'ant-btn ant-btn-link cvat-annotation-header-button';
-      const icon = document.createElement('span');
-      icon.setAttribute('data-role', 'icon');
-      icon.style.cssText = 'font-size:18px;line-height:22px';
-      const label = document.createElement('span');
-      label.setAttribute('data-role', 'label');
-      label.style.cssText = 'font-weight:600';
-      modeButton.append(icon, label);
+      modeButton = makeHeaderButton('cvat-antispill-mode-button', '', antispillSettings.mode);
       modeButton.onclick = cycleAntispillMode;
       modeButton.oncontextmenu = (e) => {
         e.preventDefault();
@@ -1427,17 +1479,8 @@
 
     let button = document.getElementById('cvat-shortcut-settings-button');
     if (!button) {
-      button = document.createElement('button');
-      button.id = 'cvat-shortcut-settings-button';
-      button.type = 'button';
-      button.className = 'ant-btn ant-btn-link cvat-annotation-header-button';
+      button = makeHeaderButton('cvat-shortcut-settings-button', 'Phím tắt', 'keyboard');
       button.title = 'Cấu hình phím tắt đổi label';
-      const icon = document.createElement('span');
-      icon.textContent = '⌨';
-      icon.style.cssText = 'font-size:20px;line-height:22px';
-      const label = document.createElement('span');
-      label.textContent = 'Phím tắt';
-      button.append(icon, label);
       button.onclick = openSettings;
     }
 
