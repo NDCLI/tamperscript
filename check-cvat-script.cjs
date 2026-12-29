@@ -28,12 +28,12 @@ function load(source, origin, hasRoot = true) {
     documentElement: hasRoot ? root : null,
     addEventListener: register('document'),
     createElement: () => ({}),
-    querySelector: () => null,
+    getElementById: () => null, querySelector: () => null,
     querySelectorAll: () => [],
   };
   vm.runInNewContext(source, {
     location: { origin }, document,
-    window: { addEventListener: register('window') }, Element, HTMLElement,
+    MutationObserver: class {observe(){}}, XMLHttpRequest: class {}, window: { fetch() {}, addEventListener: register('window') }, Element, HTMLElement,
   });
   function fire(name, values = {}) {
     const event = {

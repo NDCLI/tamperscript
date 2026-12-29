@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.2.4
-// @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy
+// @version      2.3.0
+// @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
 // @match        https://app.cvat.ai/*
@@ -79,6 +79,7 @@
         return { ...DEFAULT_ANTISPILL_SETTINGS, allowedPairs: [...DEFAULT_ALLOWED_OVERLAP_PAIRS] };
       }
       return {
+        fitHead: raw.fitHead === true,
         mode: ANTISPILL_MODE_ORDER.includes(raw.mode) ? raw.mode : DEFAULT_ANTISPILL_SETTINGS.mode,
         allowedPairs: Array.isArray(raw.allowedPairs)
           ? [...new Set([
@@ -237,7 +238,7 @@
       if (s.shapeType !== 'mask' || s.outside) continue;
       const pts = s.points;
       if (!Array.isArray(pts) || pts.length < 5) continue;
-      const sig = `${pts.length}:${pts[pts.length - 4]},${pts[pts.length - 3]},${pts[pts.length - 2]},${pts[pts.length - 1]}`;
+      const sig = pts.join(',');
       map.set(s.clientID, sig);
     }
     return map;
@@ -359,10 +360,59 @@
     return { clippedPixels, newPoints, targetModified, cuts, skipped };
   }
 
-  async function applyRealtimeAfterMaskFinish(beforeSnap) {
-    if (antispillSettings.mode === 'off' || realtimeTrimRunning) return;
+
+  function fitHead(head, people) {
+    if (head.lock || head.hidden || head.outside || head.shapeType !== 'mask' ||
+        head.label?.name?.trim().toLowerCase() !== 'head') return null;
+    const h = decodeMaskFromPoints(head.points);
+    if (!h) return null;
+    const size = countMaskPixels(h);
+    let best = null, score = 0, second = 0;
+    for (const person of people) {
+      if (person.shapeType !== 'mask' || person.outside || person.hidden ||
+          person.label?.name?.trim().toLowerCase() !== 'person') continue;
+      const pts = person.points;
+      if (!pts || pts.at(-4) > h.right || pts.at(-3) > h.bottom ||
+          pts.at(-2) < h.left || pts.at(-1) < h.top) continue;
+      const p = decodeMaskFromPoints(pts);
+      if (!p) continue;
+      const overlap = countOverlapPixels(h, p);
+      if (overlap > score) {
+        second = score;
+        score = overlap;
+        best = p;
+      } else second = Math.max(second, overlap);
+    }
+    if (!best || score === size || score < size * 0.5 || second >= score * 0.9) return null;
+    for (let i = 0; i < h.data.length; i++) {
+      if (!h.data[i]) continue;
+      const x = h.left + i % h.width - best.left;
+      const y = h.top + Math.floor(i / h.width) - best.top;
+      if (x < 0 || y < 0 || x >= best.width || y >= best.height ||
+          !best.data[y * best.width + x]) h.data[i] = 0;
+    }
+    return encodeGridToCvatPoints(h.data, h.width, h.height, h.left, h.top);
+  }
+
+  async function applyRealtimeAfterMaskFinish(beforeSnap, finish = false, manual = false) {
+    const fit = manual || (finish && antispillSettings.fitHead);
+    if (realtimeTrimRunning) {
+      if (manual) showAntispillToast('Đang xử lý mask, thử lại sau.', 'warn');
+      return;
+    }
+    if (!fit && antispillSettings.mode === 'off') return;
     const store = findCvatReduxStore();
-    if (!store) return;
+    if (!store) return showAntispillToast('Chưa kết nối được với CVAT.', 'warn');
+    const frameAtStart = store.getState()?.annotation?.player?.frame?.number;
+    const jobAtStart = store.getState()?.annotation?.job?.instance;
+    const sameFrame = () => store.getState()?.annotation?.player?.frame?.number === frameAtStart &&
+      store.getState()?.annotation?.job?.instance === jobAtStart;
+    let fitted = 0;
+    const undoItems = [];
+
+
+
+
 
     realtimeTrimRunning = true;
     try {
@@ -370,7 +420,13 @@
       let changedStates = [];
       let allStates = [];
       for (let attempt = 0; attempt < 15; attempt++) {
+        if (manual) {
+          allStates = store.getState()?.annotation?.annotations?.states || [];
+          changedStates = allStates;
+          break;
+        }
         await wait(120);
+        if (!sameFrame()) return;
         allStates = store.getState()?.annotation?.annotations?.states || [];
         const nowSnap = snapshotMaskStates(allStates);
         changedStates = [];
@@ -385,10 +441,10 @@
         if (changedStates.length > 0) break;
       }
 
-      if (changedStates.length === 0) return;
+      if (!manual && changedStates.length === 0) return;
 
-      const mode = antispillSettings.mode;
-      const undoItems = [];
+      const mode = manual ? 'off' : antispillSettings.mode;
+
       let totalClipped = 0;
       let totalCut = 0;
       let cutCount = 0;
@@ -396,7 +452,20 @@
       let mutatedAny = false;
 
       for (const targetState of changedStates) {
-        if (targetState.lock) continue;
+        if (!sameFrame()) return;
+        if (targetState.lock || targetState.hidden || targetState.outside) continue;
+        const fittedPoints = fit && fitHead(targetState, allStates);
+        if (fittedPoints) {
+          const prevPoints = [...targetState.points];
+          targetState.points = fittedPoints;
+          try { await targetState.save(); }
+          catch (err) { targetState.points = prevPoints; throw err; }
+          undoItems.push({ clientID: targetState.clientID, serverID: targetState.serverID, prevPoints });
+          lastCutUndo = { kind: 'live', frame: frameAtStart, items: undoItems, job: jobAtStart };
+          fitted++;
+          mutatedAny = true;
+        }
+        if (mode === 'off') continue;
         const result = processLiveObjectStates(targetState, allStates, mode);
         if (mode === 'clip_new' && result.targetModified) {
           if (!result.newPoints) {
@@ -435,16 +504,23 @@
           const frame = store.getState()?.annotation?.player?.frame?.number;
           lastCutUndo = { kind: 'live', frame, items: undoItems };
         }
+        if (!sameFrame()) return;
+        lastCutUndo = { kind: 'live', frame: frameAtStart, job: jobAtStart,
+          items: [...new Map([...undoItems].reverse().map(item => [item.clientID, item])).values()] };
         await refreshCvatCanvasFromStore(store);
-        if (totalClipped > 0) {
+        if (fitted) showAntispillToast(`Đã cắt ${fitted} mask head theo person.`, 'success');
+        else if (totalClipped > 0) {
           showAntispillToast(`🛡 Tách biên: ${totalClipped.toLocaleString()} px`, 'success', 2400);
         } else if (cutCount > 0) {
           showAntispillToast(`✂ Cắt đè: ${totalCut.toLocaleString()} px (${cutCount} mask)`, 'warn', 2800);
         }
+      } else if (manual) {
+        showAntispillToast('Không có đầu cần cắt hoặc chưa ghép được người rõ ràng.', 'info');
       } else if (skippedCount > 0) {
         showAntispillToast(`⚠ Bỏ qua ${skippedCount} mask (vượt ${antispillSettings.maxCutPercent}%)`, 'warn', 2600);
       }
     } catch (err) {
+      if (fit) showAntispillToast('Lỗi khi cắt đầu: ' + err.message, 'warn');
       console.warn('[CVAT Anti-Spill] Lỗi xử lý realtime:', err);
     } finally {
       realtimeTrimRunning = false;
@@ -473,18 +549,20 @@
         prevSnap = snapshotMaskStates(allStates);
         return;
       }
-      const changed = allStates.some((st) => {
-        if (st.shapeType !== 'mask' || st.outside || st.hidden) return false;
-        const prev = prevSnap.get(st.clientID);
-        if (!prev) return true;
-        const curLen = Array.isArray(st.points) ? st.points.length : 0;
-        if (curLen !== prev.len) return true;
-        const curHead = Array.isArray(st.points) ? st.points.slice(0, 6).join(',') : '';
-        return curHead !== prev.head;
-      });
+      const nextSnap = snapshotMaskStates(allStates);
+      const changed = allStates.some(st => !st.hidden && nextSnap.has(st.clientID) &&
+        nextSnap.get(st.clientID) !== prevSnap.get(st.clientID));
+
+
+
+
+
+
+
+
       if (changed) {
         const snapBefore = prevSnap;
-        prevSnap = snapshotMaskStates(allStates);
+        prevSnap = nextSnap;
         void applyRealtimeAfterMaskFinish(snapBefore);
       }
     });
@@ -492,18 +570,18 @@
 
   // Listen for CVAT mask finish button (✓) in capture phase
   document.addEventListener('click', (event) => {
-    if (antispillSettings.mode === 'off') return;
+    if (antispillSettings.mode === 'off' && !antispillSettings.fitHead) return;
     if (!(event.target instanceof Element)) return;
     const finishBtn = event.target.closest('.cvat-brush-tools-finish');
     if (!finishBtn) return;
     const store = findCvatReduxStore();
     if (!store) return;
     const beforeSnap = snapshotMaskStates(store.getState()?.annotation?.annotations?.states || []);
-    void applyRealtimeAfterMaskFinish(beforeSnap);
+    void applyRealtimeAfterMaskFinish(beforeSnap, true);
   }, true);
 
   window.addEventListener('keydown', (event) => {
-    if (antispillSettings.mode === 'off' || event.repeat) return;
+    if (antispillSettings.mode === 'off' && !antispillSettings.fitHead || event.repeat) return;
     if (isEditing(event.target)) return;
     if (event.code !== 'KeyN' && event.key?.toLowerCase() !== 'n') return;
     const toolbox = [...document.querySelectorAll('.cvat-brush-tools-toolbox')].find(isVisible);
@@ -511,7 +589,7 @@
     const store = findCvatReduxStore();
     if (!store) return;
     const beforeSnap = snapshotMaskStates(store.getState()?.annotation?.annotations?.states || []);
-    void applyRealtimeAfterMaskFinish(beforeSnap);
+    void applyRealtimeAfterMaskFinish(beforeSnap, true);
   }, true);
 
   function saveAntispillSettings(next) {
@@ -1157,6 +1235,10 @@
     }
     if (lastCutUndo.kind === 'live' && Array.isArray(lastCutUndo.items) && lastCutUndo.items.length > 0) {
       const store = findCvatReduxStore();
+      if (!store) return;
+        if (lastCutUndo.frame !== store.getState()?.annotation?.player?.frame?.number ||
+            (lastCutUndo.job && lastCutUndo.job !== store.getState()?.annotation?.job?.instance))
+          return showAntispillToast('Hãy quay lại đúng frame để hoàn tác.', 'warn');
       if (store) {
         try {
           const allStates = store.getState()?.annotation?.annotations?.states || [];
@@ -1341,6 +1423,17 @@
       undoBtn.onclick = () => void undoLastAntispillCut();
       actions.append(cleanBtn, undoBtn);
       pop.appendChild(actions);
+
+      const fitBtn = cleanBtn.cloneNode(false);
+      fitBtn.textContent = 'Cắt đầu theo người · frame này';
+      fitBtn.onclick = () => void applyRealtimeAfterMaskFinish(null, false, true);
+      const fitLabel = document.createElement('label');
+      const fitCheck = document.createElement('input');
+      fitCheck.type = 'checkbox';
+      fitCheck.checked = !!antispillSettings.fitHead;
+      fitCheck.onchange = () => saveAntispillSettings({ ...antispillSettings, fitHead: fitCheck.checked });
+      fitLabel.append(fitCheck, ' Tự cắt head theo person khi nhấn ✓ hoặc N');
+      pop.append(fitBtn, fitLabel);
 
       const wlTitle = document.createElement('div');
       wlTitle.style.cssText = 'font-size:10.5px;color:#94a3b8;font-weight:700;text-transform:uppercase;letter-spacing:.04em;';
