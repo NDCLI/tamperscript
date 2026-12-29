@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.3
-// @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Tách biên/Ghi đè mask REALTIME (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
+// @version      2.3.4
+// @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Preserve / Overwrite / Free Draw (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
 // @match        https://app.cvat.ai/*
@@ -45,15 +45,15 @@
   const HEAD_HINT = 'Tự động loại bỏ phần mask đầu nằm ngoài đường viền người.';
   const ANTISPILL_MODE_META = {
     clip_new: {
-      icon: '🛡', label: 'Tách biên', color: '#08785a',
+      icon: '🛡', label: 'Preserve', color: '#08785a',
       hint: 'Tự động loại bỏ phần vẽ chồng lên mask hiện có.',
     },
     cut_others: {
-      icon: '✂', label: 'Ghi đè', color: '#a64b00',
+      icon: '✂', label: 'Overwrite', color: '#a64b00',
       hint: 'Ưu tiên vùng vừa vẽ và cắt phần giao trên mask cũ.',
     },
     off: {
-      icon: '⏻', label: 'Vẽ tự do', color: '#596579',
+      icon: '⏻', label: 'Free Draw', color: '#596579',
       hint: 'Cho phép các mask chồng lấn mà không tự động tách biên.',
     },
   };
@@ -752,7 +752,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Thiết lập xử lý mask · 2.3.3';
+      title.textContent = 'Thiết lập xử lý mask · 2.3.4';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -788,7 +788,7 @@
       fitCheck.checked = !!antispillSettings.fitHead;
       fitCheck.onchange = () => saveAntispillSettings({ ...antispillSettings, fitHead: fitCheck.checked });
       fitLabel.title = HEAD_HINT;
-      fitLabel.append(fitCheck, ' Khớp đầu khi nhấn ✓ hoặc N, kể cả khi Vẽ tự do');
+      fitLabel.append(fitCheck, ' Khớp đầu khi nhấn ✓ hoặc N, kể cả ở chế độ Free Draw');
       pop.append(fitBtn, fitLabel);
 
       const wlTitle = document.createElement('div');
@@ -943,7 +943,7 @@
 
   window.addEventListener('keydown', (event) => {
     setCopyMode(event.altKey || event.key === 'Alt');
-    // Alt+M: đổi nhanh chế độ Tách biên / Ghi đè / Vẽ tự do
+    // Alt+M: đổi nhanh chế độ Preserve / Overwrite / Free Draw
     if (event.altKey && !event.ctrlKey && !event.metaKey && !event.repeat && event.key.toLowerCase() === 'm' && !isEditing(event.target)) {
       event.preventDefault();
       event.stopImmediatePropagation();
@@ -1484,7 +1484,7 @@
     const fullscreen = document.querySelector('.cvat-annotation-header-fullscreen-button');
     if (!fullscreen || !fullscreen.parentElement) return;
 
-    // Nút chuyển chế độ Tách biên / Ghi đè / Vẽ tự do ngay trên thanh công cụ ngang CVAT
+    // Nút chuyển chế độ Preserve / Overwrite / Free Draw ngay trên thanh công cụ ngang CVAT
     let modeButton = document.getElementById('cvat-antispill-mode-button');
     if (!modeButton) {
       modeButton = makeHeaderButton('cvat-antispill-mode-button', '', antispillSettings.mode);
