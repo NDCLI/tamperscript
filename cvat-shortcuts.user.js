@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.10
+// @version      2.3.11
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Preserve / Overwrite / Free Draw (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -81,6 +81,7 @@
   const DEFAULT_ANTISPILL_SETTINGS = {
     rulesVersion: 3,
     fastBrush: true,
+    includeBrushRim: true,
     fitHead: true,
     mode: 'clip_new', // 'clip_new' | 'cut_others' | 'off'
     allowedPairs: [...DEFAULT_ALLOWED_OVERLAP_PAIRS],
@@ -103,6 +104,7 @@
       const settings = {
         rulesVersion: DEFAULT_ANTISPILL_SETTINGS.rulesVersion,
         fastBrush: raw.fastBrush !== false,
+        includeBrushRim: raw.includeBrushRim !== false,
         fitHead: upgrade || raw.fitHead !== false,
         mode: ANTISPILL_MODE_ORDER.includes(raw.mode) && !(upgrade && raw.mode === 'off')
           ? raw.mode : DEFAULT_ANTISPILL_SETTINGS.mode,
@@ -233,9 +235,82 @@
     return size;
   }
 
+  // CVAT 2.57 saves every nonzero alpha as foreground. A partially transparent
+  // eraser edge therefore looks erased, but survives the conversion to RLE.
+  // Rasterize the cursor once in image pixels, including its white outline.
+  const brushTips = new Map();
+  function brushTip(round, diameter, color) {
+    const key = [round, diameter, color].join(':');
+    if (brushTips.has(key)) return brushTips.get(key);
+    const marker = document.createElement('canvas');
+    marker.width = marker.height = diameter;
+    const ctx = marker.getContext('2d');
+    const r = diameter / 2;
+    ctx.fillStyle = '#000';
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    if (round) ctx.arc(r, r, r - 0.5, 0, 2 * Math.PI);
+    else ctx.rect(0.5, 0.5, diameter - 1, diameter - 1);
+    ctx.fill();
+    ctx.stroke();
+
+    // Read only the small, detached cursor bitmap, never the frame or mask.
+    const image = ctx.getImageData(0, 0, diameter, diameter);
+    const data = image.data;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i]) data[i] = Math.max(80, data[i]);
+    }
+    ctx.putImageData(image, 0, 0);
+    const ink = document.createElement('canvas');
+    ink.width = ink.height = diameter;
+    const pixels = ink.getContext('2d');
+    for (let i = 3; i < data.length; i += 4) if (data[i]) data[i] = 255;
+    pixels.putImageData(image, 0, 0);
+    pixels.globalCompositeOperation = 'source-in';
+    pixels.fillStyle = color;
+    pixels.fillRect(0, 0, diameter, diameter);
+    const tip = { marker, ink };
+    if (brushTips.size >= 8) brushTips.delete(brushTips.keys().next().value);
+    brushTips.set(key, tip);
+    return tip;
+  }
+
+  // Fabric calls this same per-object renderer for the preview and the native
+  // export. No frame processing, store update or mask replacement is involved.
+  function renderBrushPixels(ctx) {
+    if (!this.visible) return;
+    const line = this.type === 'line';
+    const round = line ? this.strokeLineCap === 'round' : this.type === 'circle';
+    const width = line ? (round ? 2 * Math.round(this.strokeWidth / 2) : this.strokeWidth) : this.width;
+    const erase = this.globalCompositeOperation === 'destination-out';
+    const cursor = !erase && this.globalCompositeOperation !== 'xor';
+    const color = erase || cursor ? '#000' : (line ? this.stroke : this.fill);
+    const tip = brushTip(round, Math.round(width) + 1, color);
+    ctx.save();
+    try {
+      ctx.imageSmoothingEnabled = false;
+      ctx.globalAlpha = cursor ? this.opacity : 1;
+      ctx.globalCompositeOperation = this.globalCompositeOperation;
+      if (!line) {
+        ctx.drawImage(cursor ? tip.marker : tip.ink, Math.round(this.left), Math.round(this.top));
+      } else {
+        // CVAT stores the two top-left stamp positions on each connecting line.
+        // Both endpoints already have a dot. Fill any skipped pixels between them.
+        const x = Math.round(this.x1), y = Math.round(this.y1);
+        const dx = Math.round(this.x2) - x, dy = Math.round(this.y2) - y;
+        const steps = Math.max(Math.abs(dx), Math.abs(dy));
+        for (let i = 1; i < steps; i++) {
+          ctx.drawImage(tip.ink, x + Math.round(dx * i / steps), y + Math.round(dy * i / steps));
+        }
+      }
+    } finally { ctx.restore(); }
+  }
+
   function installBrushPreview(handler) {
     const canvas = handler?.canvas;
-    if (!internalCVAT || !antispillSettings.fastBrush || !canvas || brushPreview?.canvas === canvas ||
+    if (!internalCVAT || (!antispillSettings.fastBrush && !antispillSettings.includeBrushRim) ||
+        !canvas || brushPreview?.canvas === canvas ||
         typeof handler.renderDrawnObject === 'function' || !Array.isArray(handler.drawnObjects) ||
         !canvas.contextContainer || !canvas.contextTop || !Array.isArray(canvas.viewportTransform) ||
         canvas.selection !== false || !['renderAll', 'clearContext', 'size', 'on', 'off'].every(k => typeof canvas[k] === 'function')) return;
@@ -244,6 +319,16 @@
     let prefix = null;
     let cursor = null;
 
+    function prepareStamp({ target }) {
+      if (!antispillSettings.includeBrushRim || !target || handler.isInsertion || handler.isPolygonDrawing ||
+          !['brush', 'eraser'].includes(handler.tool?.type) ||
+          !['circle', 'rect', 'line'].includes(target.type) || target.evented || target.selectable) return;
+      const marker = target === handler.brushMarker;
+      if (!marker && !['xor', 'destination-out'].includes(target.globalCompositeOperation)) return;
+      const size = target.type === 'line' ? target.strokeWidth : target.width;
+      if (!Number.isFinite(size) || size <= 0 || size > 4096) return;
+      target.render = renderBrushPixels;
+    }
     function reset() {
       prefix = null;
       if (cursor && canvas.contextTop) canvas.clearContext(canvas.contextTop);
@@ -261,7 +346,8 @@
         for (let i = from; i < objects.length; i++) {
           const object = objects[i];
           // Leave connecting lines at native size: diagonal strokes can round differently.
-          if (ctx === canvas.contextContainer && object.objectCaching && !object.shadow && !object.clipPath &&
+          if (object.render !== renderBrushPixels && ctx === canvas.contextContainer &&
+              object.objectCaching && !object.shadow && !object.clipPath &&
               !object.stroke && (object.type === 'circle' || object.type === 'rect') &&
               !Object.hasOwn(object, '_limitCacheSize') && typeof object._limitCacheSize === 'function') {
             object._limitCacheSize = stampCacheSize;
@@ -317,6 +403,9 @@
     }
     function detach() {
       if (canvas.renderAll === renderPreview) canvas.renderAll = nativeRender;
+      canvas.off('object:added', prepareStamp);
+      if (handler.brushMarker?.render === renderBrushPixels) delete handler.brushMarker.render;
+      // Keep already drawn strokes unchanged when preferences change mid-edit.
       canvas.off('before:render', invalidate);
       canvas.off('canvas:cleared', reset);
       for (const object of handler.drawnObjects || []) {
@@ -324,9 +413,15 @@
       }
       reset();
     }
-    canvas.on('before:render', invalidate);
-    canvas.on('canvas:cleared', reset);
-    canvas.renderAll = renderPreview;
+    if (antispillSettings.includeBrushRim) {
+      canvas.on('object:added', prepareStamp);
+      prepareStamp({ target: handler.brushMarker });
+    }
+    if (antispillSettings.fastBrush) {
+      canvas.on('before:render', invalidate);
+      canvas.on('canvas:cleared', reset);
+      canvas.renderAll = renderPreview;
+    }
     brushPreview = { canvas, detach() {
       detach();
       if (canvas.lowerCanvasEl?.isConnected) nativeRender.call(canvas);
@@ -335,7 +430,7 @@
 
   if (internalCVAT) {
     const prepareBrush = event => {
-      if (!antispillSettings.fastBrush || !(event.target instanceof Element) ||
+      if ((!antispillSettings.fastBrush && !antispillSettings.includeBrushRim) || !(event.target instanceof Element) ||
           !event.target.closest('.cvat_masks_canvas_wrapper') ||
           event.target === brushPreview?.canvas.upperCanvasEl) return;
       const instance = findCvatReduxStore()?.getState()?.annotation?.canvas?.instance;
@@ -1017,7 +1112,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Thiết lập xử lý mask · 2.3.10';
+      title.textContent = 'Thiết lập xử lý mask · 2.3.11';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -1027,18 +1122,23 @@
       pop.appendChild(header);
 
       if (internalCVAT) {
-        const speed = document.createElement('label');
-        speed.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;';
-        speed.title = 'Chỉ vẽ thêm nét mới khi kéo chuột. Tắt để dùng cách hiển thị gốc của CVAT.';
-        const check = document.createElement('input');
-        check.type = 'checkbox';
-        check.checked = antispillSettings.fastBrush;
-        check.onchange = () => {
-          saveAntispillSettings({ ...antispillSettings, fastBrush: check.checked });
-          if (!check.checked) disableBrushPreview();
-        };
-        speed.append(check, ' Tăng tốc Brush và Eraser');
-        pop.appendChild(speed);
+        for (const [key, label, hint] of [
+          ['fastBrush', 'Tăng tốc Brush và Eraser', 'Chỉ vẽ thêm nét mới khi kéo chuột.'],
+          ['includeBrushRim', 'Vẽ và xóa cả viền trắng của bút', 'Áp dụng cho nét mới ở mọi cỡ bút. Vùng tác động rộng hơn số đo trong CVAT.'],
+        ]) {
+          const row = document.createElement('label');
+          row.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;';
+          row.title = hint;
+          const check = document.createElement('input');
+          check.type = 'checkbox';
+          check.checked = antispillSettings[key];
+          check.onchange = () => {
+            saveAntispillSettings({ ...antispillSettings, [key]: check.checked });
+            disableBrushPreview();
+          };
+          row.append(check, ' ' + label);
+          pop.appendChild(row);
+        }
       }
 
       const actions = document.createElement('div');
