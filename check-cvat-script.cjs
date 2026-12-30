@@ -133,8 +133,10 @@ console.log('PASS: head alignment shortcut, saved bindings, cancellation, repeat
 
 // The preview is scoped to the legacy internal mask layer. Re-render only
 // new objects until a stroke is replaced, the canvas changes or CVAT clears it.
-function brushFixture(origin, { enabled = true, modern = false } = {}) {
-  const app = load(fixed, origin, true, { 'cvat-tools-antispill-settings-v1': { rulesVersion: 3, fastBrush: enabled } });
+function brushFixture(origin, { enabled = true, modern = false, rim = true } = {}) {
+  const app = load(fixed, origin, true, {
+    'cvat-tools-antispill-settings-v1': { rulesVersion: 3, fastBrush: enabled, includeBrushRim: rim },
+  });
   const target = new HTMLElement();
   target.closest = selector => selector === '.cvat_masks_canvas_wrapper' ? target : null;
   const calls = { native: 0, strokes: 0, cursor: 0 };
@@ -155,7 +157,7 @@ function brushFixture(origin, { enabled = true, modern = false } = {}) {
   app.document.querySelector = selector => selector === '#root' ? app.root : null;
   app.fire('document:pointerover', { target });
   app.fire('document:pointerdown', { target });
-  return { handler, canvas, native, calls, events, stamp };
+  return { handler, canvas, native, calls, events, stamp, document: app.document };
 }
 for (const origin of ['http://10.43.2.147:8080', 'http://10.43.2.12:8080']) {
   for (const opts of [{ enabled: false }, { modern: true }]) {
@@ -190,6 +192,53 @@ for (const origin of ['http://10.43.2.147:8080', 'http://10.43.2.12:8080']) {
 for (const origin of [cloud, 'https://author-enclosed-backing-indication.trycloudflare.com']) {
   const a = brushFixture(new URL(origin).origin);
   assert.equal(a.canvas.renderAll, a.native);
+  assert.equal(a.events.has('object:added'), false);
 }
+// A barely visible edge still needs a fully opaque eraser. Feed a synthetic
+// cursor image with blank, faint and solid pixels into the actual renderer.
+for (const enabled of [true, false]) {
+  const origin = 'http://10.43.2.147:8080';
+  assert.equal(brushFixture(origin, { enabled, rim: false }).events.has('object:added'), false);
+  const { handler, events, document } = brushFixture(origin, { enabled });
+  document.createElement = () => {
+    const surface = {};
+    const context = {
+      beginPath() {}, arc() {}, rect() {}, fill() {}, stroke() {}, fillRect() {},
+      getImageData: () => ({ data: Uint8ClampedArray.of(0,0,0,0, 255,255,255,1, 0,0,0,255) }),
+      putImageData(image) { surface.alpha = [...image.data].filter((_, i) => i % 4 === 3); },
+    };
+    surface.getContext = () => context;
+    return surface;
+  };
+  const add = target => events.get('object:added')({ target });
+  const draws = [];
+  const ctx = { save() {}, restore() {}, drawImage(bitmap, x, y) { draws.push({ bitmap, x, y }); } };
+  for (const [type, size] of [['circle', 2], ['rect', 10], ['circle', 100]]) {
+    const shape = { type, width: size, left: 9.7, top: 11.3, visible: true, opacity: 0.75 };
+    handler.brushMarker = { ...shape, globalCompositeOperation: 'source-over' };
+    add(handler.brushMarker);
+    handler.brushMarker.render(ctx);
+    const cursor = draws.pop();
+    assert.equal(cursor.bitmap.width, size + 1);
+    for (const op of ['destination-out', 'xor']) {
+      const dot = { ...shape, globalCompositeOperation: op, fill: 'rgba(255,0,0,0.5)' };
+      add(dot);
+      dot.render(ctx);
+      const ink = draws.pop();
+      assert.deepEqual([ink.x, ink.y, ink.bitmap.width], [cursor.x, cursor.y, cursor.bitmap.width]);
+      assert.deepEqual(ink.bitmap.alpha, [0, 255, 255]);
+      assert.equal(ctx.globalCompositeOperation, op);
+    }
+  }
+  events.get('mouse:down:before')();
+  const line = { type: 'line', strokeWidth: 1, x1: 0, x2: 7, y1: 1, y2: 1, visible: true, globalCompositeOperation: 'destination-out' };
+  add(line);
+  line.render(ctx);
+  assert.equal(draws.length, 0, 'never connect a hover to an independent click');
+  const polygon = { type: 'polygon', globalCompositeOperation: 'xor' };
+  add(polygon);
+  assert.equal(polygon.render, undefined);
+}
+console.log('PASS: solid brush and eraser coverage through the outer rim, independent of preview acceleration.');
 console.log('PASS: brush preview host scope, opt-out, native fallback, cursor, append, resize and reset.');
 console.log('PASS: host matching; blocked selection/context menu/Ctrl+A; editable and Alt exceptions; Alt release/blur; Edit mask double click; early DOM startup. Simulated events only.');

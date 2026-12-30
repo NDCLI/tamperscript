@@ -209,7 +209,7 @@
 
   // CVAT 2.57 redraws every Fabric object both when the marker moves and
   // when a stamp is added. Reuse the lower canvas for the committed prefix.
-  // The original objects, final toCanvasElement export and input events stay native.
+  // Keep Fabric's object list, input events and toCanvasElement export pipeline.
   let brushPreview = null;
   function disableBrushPreview() {
     const preview = brushPreview;
@@ -318,6 +318,11 @@
     const nativeRender = canvas.renderAll;
     let prefix = null;
     let cursor = null;
+    let strokeDots = 0;
+
+    function startStroke() {
+      strokeDots = 0;
+    }
 
     function prepareStamp({ target }) {
       if (!antispillSettings.includeBrushRim || !target || handler.isInsertion || handler.isPolygonDrawing ||
@@ -327,6 +332,13 @@
       if (!marker && !['xor', 'destination-out'].includes(target.globalCompositeOperation)) return;
       const size = target.type === 'line' ? target.strokeWidth : target.width;
       if (!Number.isFinite(size) || size <= 0 || size > 4096) return;
+      // The first mouse-down can generate a line from the last hover point.
+      // Only connect two actual dots from this stroke.
+      if (!marker && target.type !== 'line') strokeDots++;
+      if (target.type === 'line' && strokeDots < 2) {
+        target.render = () => {};
+        return;
+      }
       target.render = renderBrushPixels;
     }
     function reset() {
@@ -403,6 +415,7 @@
     }
     function detach() {
       if (canvas.renderAll === renderPreview) canvas.renderAll = nativeRender;
+      canvas.off('mouse:down:before', startStroke);
       canvas.off('object:added', prepareStamp);
       if (handler.brushMarker?.render === renderBrushPixels) delete handler.brushMarker.render;
       // Keep already drawn strokes unchanged when preferences change mid-edit.
@@ -414,6 +427,7 @@
       reset();
     }
     if (antispillSettings.includeBrushRim) {
+      canvas.on('mouse:down:before', startStroke);
       canvas.on('object:added', prepareStamp);
       prepareStamp({ target: handler.brushMarker });
     }
