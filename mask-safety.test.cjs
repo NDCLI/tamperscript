@@ -14,19 +14,22 @@ function load(saved) {
   const location = { origin: 'https://app.cvat.ai', pathname: '/tasks/2/jobs/3' };
   const messages = [];
   const prompts = [];
+  const listeners = new Map();
   const annotation = { annotations: { states: [] }, player: { frame: { number: 1 } }, job: {
     instance: { id: 3, annotations: { get: async () => annotation.annotations.states }, actions: { get: async () => [] } },
   }};
   const sandbox = {
     store: { getState: () => ({ annotation }), dispatch() {} }, location,
     window: { addEventListener() {}, confirm(t) { prompts.push(t); return true; } },
-    document: { addEventListener() {}, getElementById: () => ({ appendChild(el) { messages.push(el.textContent); } }),
+    document: { addEventListener(name, listener, capture) { if (capture) listeners.set(name, listener); },
+      getElementById: () => ({ appendChild(el) { messages.push(el.textContent); } }),
       createElement: () => ({ style: {} }) },
     localStorage: { getItem: () => JSON.stringify(saved || null) },
     setTimeout(callback, ms) { if (ms === 100) queueMicrotask(callback); },
   };
   vm.runInNewContext(source, sandbox);
   return { ...sandbox.api, annotation, messages, prompts, window: sandbox.window,
+    edited(state, points) { listeners.get('canvas.edited')?.({ detail: { state, points } }); },
     set(...states) { annotation.annotations.states = states; } };
 }
 
@@ -169,5 +172,64 @@ test('finish handles one new mask and aborts if canceled or multiple masks chang
     if (mode === 'cancel') ticket.cancelled = true;
     await result;
     assert.equal(road.saved, mode === 'single' ? 1 : 0);
+  }
+});
+
+test('finishing an erase-only head edit fits remaining pixels and undo keeps the manual erasure', async () => {
+  for (const mode of ['off', 'clip_new', 'cut_others']) {
+    const a = load({ mode, fitHead: true });
+    const head = mask('head', 100);
+    const person = mask('person', 90);
+    const peer = mask('head', 95);
+    a.set(head, person, peer);
+    a.annotation.annotations.activatedStateID = head.clientID;
+    const done = a.runMaskAction('finish', {});
+    const erased = [0, 10, 5, 85, 0, 0, 99, 0];
+    head.points = [...erased];
+    await done;
+    assert.deepEqual([...head.points], [0, 10, 5, 75, 0, 0, 89, 0]);
+    assert.equal(head.saved, 1);
+    assert.equal(person.saved + peer.saved, 0);
+    await a.runMaskAction('undo');
+    assert.deepEqual([...head.points], erased);
+  }
+});
+
+test('a native mask edit identifies the edited head even when hover is elsewhere', async () => {
+  for (const clicked of [true, false]) {
+    const a = load({ fitHead: true });
+    const head = mask('head', 100);
+    const person = mask('person', 90);
+    a.set(head, person);
+    a.annotation.annotations.activatedStateID = person.clientID;
+    if (clicked) a.startFinish();
+    const after = mask('head', 98).points;
+    a.edited(head, after);
+    head.points = after;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(head.saved, 1);
+    assert.equal(person.saved, 0);
+    assert.deepEqual([...head.points], person.points);
+  }
+});
+
+test('an edit must match the explicit head and final geometry before fitting', async () => {
+  for (const scenario of ['off', 'different head', 'different result', 'locked', 'cancel', 'unchanged', 'frame']) {
+    const a = load({ fitHead: scenario !== 'off' });
+    const first = mask('head', 100);
+    const other = mask('head', 100);
+    const person = mask('person', 90);
+    a.set(first, other, person);
+    const after = mask('head', 95).points;
+    a.startFinish();
+    a.edited(first, after);
+    if (scenario === 'different head') other.points = after;
+    else if (scenario === 'different result') first.points = mask('head', 97).points;
+    else if (scenario !== 'unchanged') first.points = after;
+    if (scenario === 'locked') first.lock = true;
+    if (scenario === 'cancel') a.cancelPendingFinish();
+    if (scenario === 'frame') a.annotation.player.frame.number++;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(first.saved + other.saved + person.saved, 0, scenario);
   }
 });

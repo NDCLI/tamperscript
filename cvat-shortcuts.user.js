@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.4
+// @version      2.3.5
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Preserve / Overwrite / Free Draw (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -398,7 +398,14 @@
       const peer = readMask(other, points);
       if (peer) peers.push(peer);
     }
-    // Use only newly added pixels as the cutter. An eraser never triggers a second cut.
+    // Fit the remaining head after both additive and subtractive edits. Never
+    // use this head as a cutter or reintroduce any pixels erased by the user.
+    if (fitting) {
+      planHead(plan, active, peers);
+      return plan;
+    }
+
+    // Preserve and Overwrite still only act on newly painted pixels.
     const added = { ...active.grid, data: active.grid.data.slice() };
     if (previous) {
       const old = decodeMaskFromPoints(previous.points);
@@ -406,9 +413,7 @@
       subtract(added, old);
       if (!added.data.includes(1)) return plan;
     }
-    if (fitting) {
-      planHead(plan, active, peers);
-    } else if (mode === 'clip_new') {
+    if (mode === 'clip_new') {
       const next = active.grid;
       const size = countMaskPixels(next);
       for (const peer of peers) forOverlap(added, peer.grid, i => { next.data[i] = 0; });
@@ -617,8 +622,14 @@
           const target = changed[0];
           const old = before.get(target.clientID);
           if (states.length !== before.size + (old ? 0 : 1) ||
-              (old && Number.isInteger(selected) && selected !== target.clientID) ||
               (!old && target.serverID != null) || !visibleMask(target) || target.lock) return;
+          // The object under the cursor can differ from the one being edited.
+          // Prefer CVAT's edit event, but only when its exact result has landed.
+          const edited = anchor?.edited;
+          if (edited) {
+            if (!old || edited.id !== target.clientID || target.label.name.trim().toLowerCase() !== 'head') return;
+            if (!samePoints(target.points, edited.points)) continue;
+          } else if (old && Number.isInteger(selected) && selected !== target.clientID) return;
           plan = planEdit(states, target, old);
           break;
         }
@@ -653,15 +664,31 @@
     if (pendingFinish) pendingFinish.cancelled = true;
   }
 
-  function startFinish() {
+  function startFinish(edited = null) {
     if (antispillSettings.mode === 'off' && !antispillSettings.fitHead) return;
-    if (pendingFinish && !pendingFinish.cancelled) return;
-    const ticket = { cancelled: false };
+    if (pendingFinish && !pendingFinish.cancelled) {
+      if (edited) {
+        if (pendingFinish.edited && pendingFinish.edited.id !== edited.id) cancelPendingFinish();
+        else pendingFinish.edited = edited;
+      }
+      return;
+    }
+    const ticket = { cancelled: false, edited };
     pendingFinish = ticket;
     void runMaskAction('finish', ticket).finally(() => {
       if (pendingFinish === ticket) pendingFinish = null;
     });
   }
+
+  // Capture the native event before CVAT assigns the new points to ObjectState.
+  // The button, keyboard and canvas event share a single finish operation.
+  document.addEventListener('canvas.edited', event => {
+    if (!antispillSettings.fitHead || pendingFinish?.cancelled) return;
+    const { state, points } = event.detail || {};
+    if (!state || !visibleMask(state) || state.lock || state.label.name.trim().toLowerCase() !== 'head' ||
+        !Array.isArray(points) || points.length < 5) return;
+    startFinish({ id: state.clientID, points: [...points] });
+  }, true);
 
   document.addEventListener('click', event => {
     if (!(event.target instanceof Element)) return;
@@ -752,7 +779,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Thiết lập xử lý mask · 2.3.4';
+      title.textContent = 'Thiết lập xử lý mask · 2.3.5';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -788,7 +815,7 @@
       fitCheck.checked = !!antispillSettings.fitHead;
       fitCheck.onchange = () => saveAntispillSettings({ ...antispillSettings, fitHead: fitCheck.checked });
       fitLabel.title = HEAD_HINT;
-      fitLabel.append(fitCheck, ' Khớp đầu khi nhấn ✓ hoặc N, kể cả ở chế độ Free Draw');
+      fitLabel.append(fitCheck, ' Khớp đầu khi nhấn ✓ hoặc N sau khi vẽ, tô thêm hoặc tẩy. Áp dụng cả ở chế độ Free Draw.');
       pop.append(fitBtn, fitLabel);
 
       const wlTitle = document.createElement('div');
