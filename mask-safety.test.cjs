@@ -11,6 +11,7 @@ const source = script.slice(0, script.indexOf('  // Chặn chọn chữ vô tìn
 })();`;
 
 function load(saved) {
+  let stored = saved ? { rulesVersion: 3, ...saved } : null;
   const location = { origin: 'https://app.cvat.ai', pathname: '/tasks/2/jobs/3' };
   const messages = [];
   const prompts = [];
@@ -31,11 +32,13 @@ function load(saved) {
       querySelectorAll: selector => selector === '.cvat-brush-tools-toolbox' ? [new Element()] : [],
       getElementById: () => ({ appendChild(el) { messages.push(el.textContent); } }),
       createElement: () => ({ style: {} }) },
-    localStorage: { getItem: () => JSON.stringify(saved || null) },
+    localStorage: { getItem: () => JSON.stringify(stored), setItem(key, value) { stored = JSON.parse(value); } },
     setTimeout(callback, ms) { if (ms === 100) queueMicrotask(callback); },
   };
   vm.runInNewContext(source, sandbox);
   return { ...sandbox.api, annotation, messages, prompts, window: sandbox.window,
+    stored: () => stored,
+    drawn(points) { listeners.get('canvas.drawn')({ detail: { state: { shapeType: 'mask', points } } }); },
     finish(via) {
       if (via === 'click') listeners.get('click')({ target: new Element() });
       else listeners.get('keydown')({ code: 'KeyN', key: 'n', target: new Element() });
@@ -63,35 +66,66 @@ test('mandatory head/person and vehicle defaults, stable saved pair deletions', 
   }
   assert.ok(a.isMaskOverlapAllowed('motorbike', 'Head'));
   assert.ok(a.isMaskOverlapAllowed('head', 'bicycle'));
-  assert.ok(load({ allowedPairs: [] }).isMaskOverlapAllowed('person', 'bus'));
+  assert.ok(load({ rulesVersion: 1, allowedPairs: [] }).isMaskOverlapAllowed('person', 'bus'));
   const b = load({ allowedPairs: [], rulesVersion: 2 });
   assert.ok(b.isMaskOverlapAllowed('Head', 'person'));
   assert.equal(b.isMaskOverlapAllowed('bus', 'person'), false);
   assert.equal(a.planEdit([mask('car', 24)], mask('person', 100)).edits.length, 0);
 });
 
-test('99%, 100% and combined 64% cuts are rejected before any save', () => {
+test('automatic settings start enabled, migrate once and respect later opt-outs', () => {
+  const fresh = load();
+  const upgraded = load({ rulesVersion: 2, fitHead: false, mode: 'off', applySameLabel: false,
+    maxCutPercent: 75, allowedPairs: ['bike|bus'] });
+  for (const a of [fresh, upgraded]) {
+    assert.equal(a.settings.fitHead, true);
+    assert.equal(a.settings.applySameLabel, true);
+    assert.equal(a.settings.mode, 'clip_new');
+  }
+  assert.equal(upgraded.stored().rulesVersion, 3);
+  assert.equal(upgraded.stored().maxCutPercent, 75);
+  assert.equal(upgraded.isMaskOverlapAllowed('bus', 'person'), false);
+  assert.equal(upgraded.isMaskOverlapAllowed('bus', 'bike'), true);
+  assert.equal(load({ rulesVersion: 2, mode: 'cut_others' }).settings.mode, 'cut_others');
+  const disabled = load({ ...upgraded.stored(), fitHead: false, mode: 'off', applySameLabel: false });
+  assert.equal(disabled.settings.fitHead, false);
+  assert.equal(disabled.settings.mode, 'off');
+  assert.equal(disabled.isMaskOverlapAllowed('bus', 'bus'), true);
+});
+
+test('only frame actions enforce cut limits and no action erases the entire mask', () => {
   const a = load();
   const road = mask('road', 100);
-  for (const n of [99, 100]) assert.equal(a.planEdit([mask('car', n)], road).edits.length, 0);
+  assert.equal(a.planEdit([mask('car', 100)], road).edits.length, 0);
+  assert.equal(a.planEdit([mask('car', 99)], road).edits[0].removed, 99);
+  for (const n of [99, 100]) assert.equal(a.planFrame([road, mask('car', n)], false).edits.length, 0);
   const cars = [mask('car', 40), mask('car', 24, 40)];
-  assert.equal(a.planEdit(cars, road).edits.length, 0);
+  assert.equal(a.planEdit(cars, road).edits[0].removed, 64);
   assert.equal(a.planFrame([...cars, road], false).edits.length, 0);
   assert.equal(a.planEdit([cars[0]], road).edits[0].removed, 40);
   assert.equal(road.points[1], 100);
 });
 
-test('a reused mask only cuts with added pixels, never on pure erase', () => {
-  const a = load();
-  const car = mask('car', 30);
-  const old = a.snapshot(car);
-  car.points = mask('car', 33).points;
-  const road = mask('road', 100);
-  assert.equal(a.planEdit([road], car, old).edits[0].removed, 3);
-  a.settings.mode = 'cut_others';
-  assert.equal(a.planEdit([road], car, old).edits[0].removed, 3);
-  car.points = mask('car', 29).points;
-  assert.equal(a.planEdit([road], car, old).edits.length, 0);
+test('erase-only edits clean up a single preexisting overlap with the same label', async () => {
+  for (const mode of ['clip_new', 'cut_others']) {
+    const a = load({ mode, maxCutPercent: 5 });
+    const car = mask('car', 12);
+    const peer = mask('car', 10, 9);
+    a.set(car, peer);
+    a.annotation.annotations.activatedStateID = peer.clientID;
+    const erased = mask('car', 10).points;
+    a.edited(car, erased);
+    car.points = [...erased];
+    await new Promise(resolve => setImmediate(resolve));
+    const target = mode === 'clip_new' ? car : peer;
+    assert.equal(target.saved, 1);
+    assert.equal(target.points[1], 9);
+    assert.equal(car.saved + peer.saved, 1);
+    assert.equal(a.prompts.length, 0);
+    await a.runMaskAction('undo');
+    assert.deepEqual([...car.points], erased);
+    assert.deepEqual([...peer.points], [0, 10, 9, 0, 18, 0]);
+  }
 });
 
 test('does not overwrite hidden, locked, outside, missing-label or malformed masks', () => {
@@ -130,18 +164,19 @@ test('only frame alignment requires 80% and enforces the hard cut limit for head
   assert.equal(person.saved, 0);
 });
 
-test('both paths require a clear lead and matching group, with no second pass', () => {
+test('brush fits the single best person even with a one-pixel lead, frame actions require a clear lead', () => {
   const a = load({ fitHead: true });
   const head = mask('head', 100);
   for (const peers of [[mask('person', 55), mask('person', 45, 55)],
-    [mask('person', 90), mask('person', 82)], [mask('person', 90, 0, { hidden: true })]]) {
-    assert.equal(a.planEdit(peers, head).edits.length, 0);
+    [mask('person', 90), mask('person', 89)]]) {
+    assert.deepEqual([...a.planEdit(peers, head).edits[0].next], peers[0].points);
     assert.equal(a.planFrame([head, ...peers], true).edits.length, 0);
   }
+  assert.equal(a.planEdit([mask('person', 90, 0, { hidden: true })], head).edits.length, 0);
   const body = mask('person', 80, 20);
   const edits = a.planEdit([body, mask('road', 10, 20)], head).edits;
   assert.equal(edits.length, 1);
-  assert.deepEqual([...edits[0].next], [0, 80, 20, 0, 99, 0]);
+  assert.deepEqual([...edits[0].next], [0, 70, 30, 0, 99, 0]);
   head.group = { id: 2 };
   assert.equal(a.planEdit([body], head).edits.length, 0);
   assert.equal(a.planFrame([head, body], true).edits.length, 0);
@@ -168,7 +203,7 @@ test('manual head edits bypass both cut thresholds and undo restores the brush r
     for (const [mode, via, initialSize] of [
       ['off', 'click', 110], ['off', 'n', 90], ['clip_new', 'click', 90], ['cut_others', 'n', 110],
     ]) {
-      const a = load({ fitHead: true, maxCutPercent: limit, mode });
+      const a = load({ fitHead: true, applySameLabel: false, maxCutPercent: limit, mode });
       const head = mask('head', initialSize);
       const person = mask('person', overlap);
       const peer = mask('head', 100);
@@ -188,18 +223,92 @@ test('manual head edits bypass both cut thresholds and undo restores the brush r
   }
 });
 
-test('the manual head exception cannot silently trim another mask in Overwrite', async () => {
-  const a = load({ fitHead: true, mode: 'cut_others', maxCutPercent: 100 });
+test('Overwrite handles several large cuts without prompting and undoes them together', async () => {
+  const a = load({ mode: 'cut_others', maxCutPercent: 5 });
   const road = mask('road', 100);
+  const wall = mask('wall', 62);
   const car = mask('car', 60, 0, { serverID: undefined });
-  a.window.confirm = text => { a.prompts.push(text); return false; };
-  a.set(road);
+  a.set(road, wall);
   a.finish('click');
-  a.set(road, car);
+  a.drawn(car.points);
+  a.set(road, wall, car);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(a.prompts.length, 1);
-  assert.match(a.prompts[0], /60\/100 px/);
-  assert.equal(road.saved + car.saved, 0);
+  assert.equal(a.prompts.length, 0);
+  assert.equal(road.points[1], 40);
+  assert.equal(wall.points[1], 2);
+  assert.equal(car.saved, 0);
+  await a.runMaskAction('undo');
+  assert.equal(road.points[1], 100);
+  assert.equal(wall.points[1], 62);
+});
+
+test('canvas.drawn trims a single protruding pixel whether the head or person is drawn last', async () => {
+  for (const drawHead of [true, false]) {
+    const a = load();
+    // The 3x3 head protrudes by one pixel at the upper left of a 3x4 person.
+    const head = mask('head', 1, 0, { points: [0, 9, 10, 20, 12, 22] });
+    const person = mask('person', 1, 0, { points: [1, 11, 10, 20, 12, 23] });
+    const fresh = drawHead ? head : person;
+    fresh.serverID = undefined;
+    a.set(drawHead ? person : head);
+    a.drawn(fresh.points);
+    a.set(head, person);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual([...head.points], [1, 8, 10, 20, 12, 22]);
+    assert.equal(head.saved, 1);
+    assert.equal(person.saved, 0);
+    assert.equal(a.prompts.length, 0);
+    await a.runMaskAction('undo');
+    assert.deepEqual([...head.points], [0, 9, 10, 20, 12, 22]);
+  }
+});
+
+test('editing a person fits the matching head only, never another person’s head or a locked one', async () => {
+  const a = load({ mode: 'off' });
+  const person = mask('person', 100);
+  const head = mask('head', 20);
+  const locked = mask('head', 20, 0, { lock: true });
+  const otherPerson = mask('person', 60, 70);
+  const otherHead = mask('head', 25, 90);
+  a.set(person, head, otherPerson, otherHead, locked);
+  const stroke = mask('person', 99, 1).points;
+  a.edited(person, stroke);
+  person.points = [...stroke];
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([...head.points], [0, 19, 1, 0, 19, 0]);
+  assert.equal(otherHead.saved + locked.saved + otherPerson.saved + person.saved, 0);
+});
+
+test('native draws require the newly created mask to match the exact stroke', async () => {
+  const a = load();
+  const peer = mask('wall', 10);
+  const road = mask('road', 15, 0, { serverID: undefined });
+  a.set(peer);
+  a.drawn(mask('road', 14).points);
+  a.set(peer, road);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(road.saved + peer.saved, 0);
+  assert.match(a.messages.join(' '), /CVAT/);
+});
+
+test('Preserve combines a head fit and same-label overlap in one save, Overwrite uses only fitted pixels', async () => {
+  for (const mode of ['clip_new', 'cut_others']) {
+    const a = load({ mode });
+    const head = mask('head', 100, 0, { serverID: undefined });
+    const person = mask('person', 90);
+    const peer = mask('head', 11, 89);
+    a.set(person, peer);
+    a.drawn(head.points);
+    a.set(person, peer, head);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(head.saved, 1);
+    assert.equal(head.points[1], mode === 'clip_new' ? 89 : 90);
+    assert.equal(peer.points[1], mode === 'clip_new' ? 11 : 10);
+    assert.equal(person.saved + a.prompts.length, 0);
+    await a.runMaskAction('undo');
+    assert.equal(head.points[1], 100);
+    assert.equal(peer.points[1], 11);
+  }
 });
 
 test('manual preview, cancellation, undo and no automatic hiding', async () => {
@@ -273,7 +382,7 @@ test('finishing an erase-only head edit fits remaining pixels and undo keeps the
     const a = load({ mode, fitHead: true });
     const head = mask('head', 100);
     const person = mask('person', 75);
-    const peer = mask('head', 95);
+    const peer = mask('head', 95, 110);
     a.set(head, person, peer);
     a.annotation.annotations.activatedStateID = head.clientID;
     const done = a.runMaskAction('finish', {});
@@ -368,9 +477,8 @@ test('equal box and area with different erased pixels must be rejected and expla
   assert.match(a.messages.join(' '), /Khớp đầu/);
 });
 
-test('existing head finishes explain missing, ambiguous, one-pixel and complete matches', async () => {
-  for (const people of [[], [mask('person', 90), mask('person', 89)],
-    [mask('person', 30), mask('person', 26)], [mask('person', 1)], [mask('person', 100)]]) {
+test('existing head finishes explain missing, tied and complete matches', async () => {
+  for (const people of [[], [mask('person', 90), mask('person', 90, 10)], [mask('person', 100)]]) {
     const a = load({ fitHead: true });
     const head = mask('head', 100);
     a.set(head, ...people);
