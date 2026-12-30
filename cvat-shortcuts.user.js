@@ -222,12 +222,10 @@
     const { width, height } = dims;
     const size = Object.getPrototypeOf(this)._limitCacheSize.call(this, dims);
     const cache = this._cacheCanvas;
-    // Square caps on diagonal links can extend beyond the stroke's bounding box.
-    const pad = this.type === 'line' ? 8 + this.strokeWidth * Math.max(size.zoomX, size.zoomY) : 8;
     if (cache && size.width === 256 && size.height === 256 && !size.capped &&
-        width > 0 && height > 0 && width + pad <= 240 && height + pad <= 240) {
-      size.width = Math.ceil((width + pad) / 2) * 2;
-      size.height = Math.ceil((height + pad) / 2) * 2;
+        width > 0 && height > 0 && width <= 224 && height <= 224) {
+      size.width = Math.ceil((width + 8) / 2) * 2;
+      size.height = Math.ceil((height + 8) / 2) * 2;
       // A fresh browser canvas starts at 300 x 150. Fabric normally only grows it.
       if (cache.width !== size.width) cache.width = size.width;
       if (cache.height !== size.height) cache.height = size.height;
@@ -262,8 +260,9 @@
         ctx.transform(...canvas.viewportTransform);
         for (let i = from; i < objects.length; i++) {
           const object = objects[i];
+          // Leave connecting lines at native size: diagonal strokes can round differently.
           if (ctx === canvas.contextContainer && object.objectCaching && !object.shadow && !object.clipPath &&
-              (object.type === 'line' || (!object.stroke && (object.type === 'circle' || object.type === 'rect'))) &&
+              !object.stroke && (object.type === 'circle' || object.type === 'rect') &&
               !Object.hasOwn(object, '_limitCacheSize') && typeof object._limitCacheSize === 'function') {
             object._limitCacheSize = stampCacheSize;
           }
