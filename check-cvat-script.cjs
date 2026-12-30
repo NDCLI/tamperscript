@@ -130,4 +130,66 @@ checkHeadShortcut({ 'fit-heads': 'Alt+J' }, 'J');
 checkHeadShortcut({ 'fit-heads': '' }, null);
 checkHeadShortcut({ brush: 'Alt+H' }, null);
 console.log('PASS: head alignment shortcut, saved bindings, cancellation, repeat, editable and composition guards.');
+
+// The preview is scoped to the legacy internal mask layer. Re-render only
+// new objects until a stroke is replaced, the canvas changes or CVAT clears it.
+function brushFixture(origin, { enabled = true, modern = false } = {}) {
+  const app = load(fixed, origin, true, { 'cvat-tools-antispill-settings-v1': { rulesVersion: 3, fastBrush: enabled } });
+  const target = new HTMLElement();
+  target.closest = selector => selector === '.cvat_masks_canvas_wrapper' ? target : null;
+  const calls = { native: 0, strokes: 0, cursor: 0 };
+  const events = new Map();
+  const context = () => ({ canvas: { width: 128, height: 64 }, save() {}, restore() {}, transform() {} });
+  const marker = { left: 1, top: 2, render(ctx) { assert.equal(ctx, canvas.contextTop); calls.cursor++; } };
+  const native = () => { calls.native++; };
+  const canvas = { contextTop: context(), contextContainer: context(), upperCanvasEl: target,
+    viewportTransform: [1, 0, 0, 1, 0, 0], selection: false, clearContext() {}, renderAll: native,
+    on: (name, cb) => events.set(name, cb), off: name => events.delete(name),
+    size: () => handler.drawnObjects.length + Number(!!handler.brushMarker) };
+  const stamp = () => ({ render(ctx) { assert.equal(ctx, canvas.contextContainer); calls.strokes++; } });
+  const handler = { canvas, drawnObjects: [stamp()], brushMarker: marker, isDrawing: true, tool: { type: 'brush' } };
+  if (modern) handler.renderDrawnObject = () => {};
+  const store = { dispatch() {}, getState: () => ({ annotation: { annotations: { states: [] },
+    canvas: { instance: { view: { masksHandler: handler } } } } }) };
+  app.root.__reactContainer$mock = { memoizedProps: { store } };
+  app.document.querySelector = selector => selector === '#root' ? app.root : null;
+  app.fire('document:pointerover', { target });
+  app.fire('document:pointerdown', { target });
+  return { handler, canvas, native, calls, events, stamp };
+}
+for (const origin of ['http://10.43.2.147:8080', 'http://10.43.2.12:8080']) {
+  for (const opts of [{ enabled: false }, { modern: true }]) {
+    const a = brushFixture(origin, opts);
+    assert.equal(a.canvas.renderAll, a.native);
+  }
+  const { canvas, handler, calls, stamp, events } = brushFixture(origin);
+  canvas.renderAll();
+  for (let i = 0; i < 100; i++) {
+    handler.brushMarker.left++;
+    canvas.renderAll();
+    handler.drawnObjects.push(stamp());
+    canvas.renderAll();
+  }
+  assert.deepEqual(calls, { strokes: 101, cursor: 101, native: 0 });
+  events.get('before:render')({ ctx: {} });
+  canvas.renderAll();
+  assert.equal(calls.strokes, 101, 'a separate export canvas does not reset the preview');
+  handler.drawnObjects = [stamp(), stamp()];
+  canvas.renderAll();
+  assert.equal(calls.strokes, 103);
+  canvas.contextContainer.canvas.width++;
+  canvas.renderAll();
+  assert.equal(calls.strokes, 105);
+  events.get('canvas:cleared')();
+  canvas.renderAll();
+  assert.equal(calls.strokes, 107);
+  handler.isPolygonDrawing = true;
+  canvas.renderAll();
+  assert.equal(calls.native, 1);
+}
+for (const origin of [cloud, 'https://author-enclosed-backing-indication.trycloudflare.com']) {
+  const a = brushFixture(new URL(origin).origin);
+  assert.equal(a.canvas.renderAll, a.native);
+}
+console.log('PASS: brush preview host scope, opt-out, native fallback, cursor, append, resize and reset.');
 console.log('PASS: host matching; blocked selection/context menu/Ctrl+A; editable and Alt exceptions; Alt release/blur; Edit mask double click; early DOM startup. Simulated events only.');

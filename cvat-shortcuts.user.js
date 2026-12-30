@@ -222,10 +222,12 @@
     const { width, height } = dims;
     const size = Object.getPrototypeOf(this)._limitCacheSize.call(this, dims);
     const cache = this._cacheCanvas;
+    // Square caps on diagonal links can extend beyond the stroke's bounding box.
+    const pad = this.type === 'line' ? 8 + this.strokeWidth * Math.max(size.zoomX, size.zoomY) : 8;
     if (cache && size.width === 256 && size.height === 256 && !size.capped &&
-        width > 0 && height > 0 && width <= 224 && height <= 224) {
-      size.width = Math.ceil((width + 8) / 2) * 2;
-      size.height = Math.ceil((height + 8) / 2) * 2;
+        width > 0 && height > 0 && width + pad <= 240 && height + pad <= 240) {
+      size.width = Math.ceil((width + pad) / 2) * 2;
+      size.height = Math.ceil((height + pad) / 2) * 2;
       // A fresh browser canvas starts at 300 x 150. Fabric normally only grows it.
       if (cache.width !== size.width) cache.width = size.width;
       if (cache.height !== size.height) cache.height = size.height;
@@ -260,9 +262,8 @@
         ctx.transform(...canvas.viewportTransform);
         for (let i = from; i < objects.length; i++) {
           const object = objects[i];
-          if (ctx === canvas.contextContainer && object.objectCaching &&
-              (object.type === 'circle' || object.type === 'rect') &&
-              !object.stroke && !object.shadow && !object.clipPath &&
+          if (ctx === canvas.contextContainer && object.objectCaching && !object.shadow && !object.clipPath &&
+              (object.type === 'line' || (!object.stroke && (object.type === 'circle' || object.type === 'rect'))) &&
               !Object.hasOwn(object, '_limitCacheSize') && typeof object._limitCacheSize === 'function') {
             object._limitCacheSize = stampCacheSize;
           }
@@ -276,8 +277,9 @@
       const lower = canvas.contextContainer;
       const upper = canvas.contextTop;
       if ((!handler.isDrawing && !handler.isEditing) || handler.isInsertion || handler.isPolygonDrawing ||
-          !['brush', 'eraser'].includes(handler.tool?.type) || !marker || !lower || !upper ||
-          canvas.size() !== list.length + 1 || canvas.getActiveObject?.()) {
+          !['brush', 'eraser'].includes(handler.tool?.type) || (!marker && !handler.isMouseDown) ||
+          !lower || !upper || !Array.isArray(list) ||
+          canvas.size() !== list.length + Number(!!marker) || canvas.getActiveObject?.()) {
         reset();
         return nativeRender.call(canvas);
       }
@@ -298,10 +300,13 @@
           prefix.count = list.length;
           prefix.last = list[list.length - 1];
         }
-        if (!cursor || cursor.marker !== marker || cursor.x !== marker.left || cursor.y !== marker.top) {
+        if (marker && (!cursor || cursor.marker !== marker || cursor.x !== marker.left || cursor.y !== marker.top)) {
           canvas.clearContext(upper);
           paint(upper, [marker], 0);
           cursor = { marker, x: marker.left, y: marker.top };
+        } else if (!marker && cursor) {
+          canvas.clearContext(upper);
+          cursor = null;
         }
         return canvas;
       } catch (error) {
