@@ -215,6 +215,24 @@
     if (preview) preview.detach();
   }
 
+  // Fabric 5.3 normally retains at least 256 x 256 pixels for every tiny dot.
+  // Keep its native scale and centering, with an even-sized transparent border.
+  // Only these individual CVAT brush stamps get smaller backing canvases.
+  function stampCacheSize(dims) {
+    const { width, height } = dims;
+    const size = Object.getPrototypeOf(this)._limitCacheSize.call(this, dims);
+    const cache = this._cacheCanvas;
+    if (cache && size.width === 256 && size.height === 256 && !size.capped &&
+        width > 0 && height > 0 && width <= 224 && height <= 224) {
+      size.width = Math.ceil((width + 8) / 2) * 2;
+      size.height = Math.ceil((height + 8) / 2) * 2;
+      // A fresh browser canvas starts at 300 x 150. Fabric normally only grows it.
+      if (cache.width !== size.width) cache.width = size.width;
+      if (cache.height !== size.height) cache.height = size.height;
+    }
+    return size;
+  }
+
   function installBrushPreview(handler) {
     const canvas = handler?.canvas;
     if (!internalCVAT || !antispillSettings.fastBrush || !canvas || brushPreview?.canvas === canvas ||
@@ -240,7 +258,16 @@
       try {
         ctx.imageSmoothingEnabled = canvas.imageSmoothingEnabled;
         ctx.transform(...canvas.viewportTransform);
-        for (let i = from; i < objects.length; i++) objects[i].render(ctx);
+        for (let i = from; i < objects.length; i++) {
+          const object = objects[i];
+          if (ctx === canvas.contextContainer && object.objectCaching &&
+              (object.type === 'circle' || object.type === 'rect') &&
+              !object.stroke && !object.shadow && !object.clipPath &&
+              !Object.hasOwn(object, '_limitCacheSize') && typeof object._limitCacheSize === 'function') {
+            object._limitCacheSize = stampCacheSize;
+          }
+          object.render(ctx);
+        }
       } finally { ctx.restore(); }
     }
     function renderPreview() {
@@ -288,6 +315,9 @@
       if (canvas.renderAll === renderPreview) canvas.renderAll = nativeRender;
       canvas.off('before:render', invalidate);
       canvas.off('canvas:cleared', reset);
+      for (const object of handler.drawnObjects || []) {
+        if (object._limitCacheSize === stampCacheSize) delete object._limitCacheSize;
+      }
       reset();
     }
     canvas.on('before:render', invalidate);
