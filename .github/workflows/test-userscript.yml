@@ -1,0 +1,24 @@
+name: Test CVAT userscript
+
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - name: Check userscript syntax and shortcuts
+        run: |
+          node --check cvat-shortcuts.user.js
+          node check-cvat-script.cjs
+      - name: Check mask fitting and safety
+        run: node --test mask-safety.test.cjs
