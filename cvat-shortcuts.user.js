@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.7
+// @version      2.3.8
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Preserve / Overwrite / Free Draw (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -42,7 +42,7 @@
   const ANTISPILL_STORAGE_KEY = 'cvat-tools-antispill-settings-v1';
   const ANTISPILL_MAX_MASK_PIXELS = 40_000_000;
   const ANTISPILL_MODE_ORDER = ['clip_new', 'cut_others', 'off'];
-  const HEAD_HINT = 'Nhấn ✓ hoặc N để cắt phần đầu nằm ngoài mask người, kể cả khi độ khớp dưới 80%.';
+  const HEAD_HINT = 'Nhấn ✓ hoặc N để tự cắt phần đầu nằm ngoài mask người mà không cần xác nhận.';
   const ANTISPILL_MODE_META = {
     clip_new: {
       icon: '🛡', label: 'Preserve', color: '#08785a',
@@ -353,7 +353,7 @@
     }
     const points = encodeGridToCvatPoints(next.data, next.width, next.height, next.left, next.top);
     if (!points) return false;
-    plan.edits.push({ ...snapshot(mask.state), next: points, removed, originalSize, overLimit });
+    plan.edits.push({ ...snapshot(mask.state), next: points, removed, originalSize, manualHead });
     return true;
   }
 
@@ -699,10 +699,9 @@
         return;
       }
       const total = edits.reduce((n, e) => n + e.removed, 0);
-      const overLimit = edits.some(e => e.overLimit);
-      if (action !== 'finish' || edits.length > 1 || overLimit || edits.some(e => e.removed > e.originalSize * 0.4)) {
+      // Only a brush finish fitting its own head may skip the large-cut prompt.
+      if (action !== 'finish' || edits.length > 1 || edits.some(e => !e.manualHead && e.removed > e.originalSize * 0.4)) {
         const summary = edits.slice(0, 12).map(e => e.name + ' #' + e.clientID + ' · bỏ ' + e.removed + '/' + e.originalSize + ' px');
-        if (overLimit) summary.push('Phần cần cắt vượt mức ' + ctx.cfg.maxCutPercent + '%. Chọn Hủy để giữ nguyên mask vừa sửa.');
         if (edits.length > 12) summary.push('… và ' + (edits.length - 12) + ' mask khác.');
         if (!window.confirm(['Job #' + ctx.jobID + ' · Frame ' + ctx.frame, ...summary, details,
           'Cắt ' + total + ' px trên ' + edits.length + ' mask?'].filter(Boolean).join('\n'))) return;
@@ -842,7 +841,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Thiết lập xử lý mask · 2.3.7';
+      title.textContent = 'Thiết lập xử lý mask · 2.3.8';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -970,7 +969,7 @@
       hint.style.cssText = 'font-size:10.5px;color:#94a3b8;line-height:1.35;';
       const ctx = context();
       hint.textContent = ctx
-        ? 'Job #' + ctx.jobID + ' · Frame ' + ctx.frame + ' · Mốc 80% chỉ áp dụng cho nút Căn chỉnh mask đầu. Khi vẽ hoặc sửa đầu, bạn sẽ được hỏi trước nếu cần cắt quá 40% hoặc vượt mức đã đặt.'
+        ? 'Job #' + ctx.jobID + ' · Frame ' + ctx.frame + ' · Khi vẽ hoặc sửa đầu, bạn không cần xác nhận dù phần cắt vượt mức đã đặt. Nút Căn chỉnh mask đầu yêu cầu khớp ít nhất 80% và hỏi trước khi cắt.'
         : 'Không xác nhận được job. Tạm dừng cắt mask.';
       pop.appendChild(hint);
     };

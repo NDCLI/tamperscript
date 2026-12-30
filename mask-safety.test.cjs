@@ -116,8 +116,15 @@ test('only frame alignment requires 80% and enforces the hard cut limit for head
   assert.equal(head.saved, 0);
   assert.equal(a.prompts.length, 0);
   a.settings.maxCutPercent = 40;
+  const confirm = a.window.confirm;
+  a.window.confirm = text => { a.prompts.push(text); return false; };
   await a.runMaskAction('heads');
-  assert.equal(a.prompts.length, 1);
+  assert.match(a.prompts[0], /20\/100 px/);
+  assert.equal(head.saved, 0);
+  assert.equal(head.points[1], 100);
+  a.window.confirm = confirm;
+  await a.runMaskAction('heads');
+  assert.equal(a.prompts.length, 2);
   assert.equal(head.saved, 1);
   assert.deepEqual([...head.points], person.points);
   assert.equal(person.saved, 0);
@@ -140,8 +147,8 @@ test('both paths require a clear lead and matching group, with no second pass', 
   assert.equal(a.planFrame([head, body], true).edits.length, 0);
 });
 
-test('a newly drawn head fits below 80% without prompting up to the cut limit', async () => {
-  for (const [via, overlap] of [['click', 79], ['n', 65], ['click', 60]]) {
+test('a newly drawn head fits without prompting even when the cut exceeds 40%', async () => {
+  for (const [via, overlap] of [['click', 79], ['n', 65], ['click', 60], ['n', 59], ['click', 10]]) {
     const a = load({ fitHead: true, mode: 'off' });
     const head = mask('head', 100, 0, { serverID: undefined });
     const person = mask('person', overlap);
@@ -156,30 +163,43 @@ test('a newly drawn head fits below 80% without prompting up to the cut limit', 
   }
 });
 
-test('large edits to a single head require confirmation and preserve the manual stroke on cancel or undo', async () => {
+test('manual head edits bypass both cut thresholds and undo restores the brush result', async () => {
   for (const [overlap, limit] of [[79, 10], [59, 40], [30, 40], [10, 40], [30, 100]]) {
-    for (const accept of [true, false]) {
-      const a = load({ fitHead: true, maxCutPercent: limit, mode: 'cut_others' });
-      const head = mask('head', 110);
+    for (const [mode, via, initialSize] of [
+      ['off', 'click', 110], ['off', 'n', 90], ['clip_new', 'click', 90], ['cut_others', 'n', 110],
+    ]) {
+      const a = load({ fitHead: true, maxCutPercent: limit, mode });
+      const head = mask('head', initialSize);
       const person = mask('person', overlap);
       const peer = mask('head', 100);
       a.set(head, person, peer);
-      a.window.confirm = text => { a.prompts.push(text); return accept; };
-      const erased = mask('head', 100).points;
-      a.edited(head, erased);
-      head.points = [...erased];
+      const stroke = mask('head', 100).points;
+      a.finish(via);
+      a.edited(head, stroke);
+      head.points = [...stroke];
       await new Promise(resolve => setImmediate(resolve));
-      assert.equal(a.prompts.length, 1);
-      assert.ok(a.prompts[0].includes((100 - overlap) + '/100 px'));
-      assert.equal(head.saved, accept ? 1 : 0);
-      if (accept) {
-        assert.deepEqual([...head.points], person.points);
-        await a.runMaskAction('undo');
-      }
-      assert.deepEqual([...head.points], erased);
+      assert.equal(a.prompts.length, 0);
+      assert.equal(head.saved, 1);
+      assert.deepEqual([...head.points], person.points);
+      await a.runMaskAction('undo');
+      assert.deepEqual([...head.points], stroke);
       assert.equal(person.saved + peer.saved, 0);
     }
   }
+});
+
+test('the manual head exception cannot silently trim another mask in Overwrite', async () => {
+  const a = load({ fitHead: true, mode: 'cut_others', maxCutPercent: 100 });
+  const road = mask('road', 100);
+  const car = mask('car', 60, 0, { serverID: undefined });
+  a.window.confirm = text => { a.prompts.push(text); return false; };
+  a.set(road);
+  a.finish('click');
+  a.set(road, car);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(a.prompts.length, 1);
+  assert.match(a.prompts[0], /60\/100 px/);
+  assert.equal(road.saved + car.saved, 0);
 });
 
 test('manual preview, cancellation, undo and no automatic hiding', async () => {
