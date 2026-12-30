@@ -15,13 +15,20 @@ function load(saved) {
   const messages = [];
   const prompts = [];
   const listeners = new Map();
+  class Element {
+    closest(selector) { return selector === '.cvat-brush-tools-finish' ? this : null; }
+    getAttribute() { return null; }
+  }
   const annotation = { annotations: { states: [] }, player: { frame: { number: 1 } }, job: {
     instance: { id: 3, annotations: { get: async () => annotation.annotations.states }, actions: { get: async () => [] } },
   }};
   const sandbox = {
     store: { getState: () => ({ annotation }), dispatch() {} }, location,
-    window: { addEventListener() {}, confirm(t) { prompts.push(t); return true; } },
+    Element, HTMLElement: Element, isVisible: () => true,
+    window: { addEventListener(name, listener) { listeners.set(name, listener); },
+      confirm(t) { prompts.push(t); return true; } },
     document: { addEventListener(name, listener, capture) { if (capture) listeners.set(name, listener); },
+      querySelectorAll: selector => selector === '.cvat-brush-tools-toolbox' ? [new Element()] : [],
       getElementById: () => ({ appendChild(el) { messages.push(el.textContent); } }),
       createElement: () => ({ style: {} }) },
     localStorage: { getItem: () => JSON.stringify(saved || null) },
@@ -29,6 +36,10 @@ function load(saved) {
   };
   vm.runInNewContext(source, sandbox);
   return { ...sandbox.api, annotation, messages, prompts, window: sandbox.window,
+    finish(via) {
+      if (via === 'click') listeners.get('click')({ target: new Element() });
+      else listeners.get('keydown')({ code: 'KeyN', key: 'n', target: new Element() });
+    },
     edited(state, points) { listeners.get('canvas.edited')?.({ detail: { state, points } }); },
     set(...states) { annotation.annotations.states = states; } };
 }
@@ -91,22 +102,84 @@ test('does not overwrite hidden, locked, outside, missing-label or malformed mas
   }
 });
 
-test('head requires 80%, a clear lead and matching group; never applies a second pass', () => {
+test('only frame alignment requires 80% and enforces the hard cut limit for heads', async () => {
   const a = load({ fitHead: true });
   const head = mask('head', 100);
-  for (const peers of [[mask('person', 55), mask('person', 45, 55)], [mask('person', 79)],
+  const person = mask('person', 79);
+  a.set(head, person);
+  await a.runMaskAction('heads');
+  assert.equal(head.saved, 0);
+  assert.match(a.messages.join(' '), /80%/);
+  person.points = mask('person', 80).points;
+  a.settings.maxCutPercent = 10;
+  await a.runMaskAction('heads');
+  assert.equal(head.saved, 0);
+  assert.equal(a.prompts.length, 0);
+  a.settings.maxCutPercent = 40;
+  await a.runMaskAction('heads');
+  assert.equal(a.prompts.length, 1);
+  assert.equal(head.saved, 1);
+  assert.deepEqual([...head.points], person.points);
+  assert.equal(person.saved, 0);
+});
+
+test('both paths require a clear lead and matching group, with no second pass', () => {
+  const a = load({ fitHead: true });
+  const head = mask('head', 100);
+  for (const peers of [[mask('person', 55), mask('person', 45, 55)],
     [mask('person', 90), mask('person', 82)], [mask('person', 90, 0, { hidden: true })]]) {
     assert.equal(a.planEdit(peers, head).edits.length, 0);
+    assert.equal(a.planFrame([head, ...peers], true).edits.length, 0);
   }
   const body = mask('person', 80, 20);
   const edits = a.planEdit([body, mask('road', 10, 20)], head).edits;
   assert.equal(edits.length, 1);
   assert.deepEqual([...edits[0].next], [0, 80, 20, 0, 99, 0]);
-  a.settings.maxCutPercent = 10;
-  assert.equal(a.planEdit([body], head).edits.length, 0);
-  a.settings.maxCutPercent = 40;
   head.group = { id: 2 };
   assert.equal(a.planEdit([body], head).edits.length, 0);
+  assert.equal(a.planFrame([head, body], true).edits.length, 0);
+});
+
+test('a newly drawn head fits below 80% without prompting up to the cut limit', async () => {
+  for (const [via, overlap] of [['click', 79], ['n', 65], ['click', 60]]) {
+    const a = load({ fitHead: true, mode: 'off' });
+    const head = mask('head', 100, 0, { serverID: undefined });
+    const person = mask('person', overlap);
+    a.set(person);
+    a.finish(via);
+    a.set(person, head);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(a.prompts.length, 0);
+    assert.equal(head.saved, 1);
+    assert.deepEqual([...head.points], person.points);
+    assert.equal(person.saved, 0);
+  }
+});
+
+test('large edits to a single head require confirmation and preserve the manual stroke on cancel or undo', async () => {
+  for (const [overlap, limit] of [[79, 10], [59, 40], [30, 40], [10, 40], [30, 100]]) {
+    for (const accept of [true, false]) {
+      const a = load({ fitHead: true, maxCutPercent: limit, mode: 'cut_others' });
+      const head = mask('head', 110);
+      const person = mask('person', overlap);
+      const peer = mask('head', 100);
+      a.set(head, person, peer);
+      a.window.confirm = text => { a.prompts.push(text); return accept; };
+      const erased = mask('head', 100).points;
+      a.edited(head, erased);
+      head.points = [...erased];
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(a.prompts.length, 1);
+      assert.ok(a.prompts[0].includes((100 - overlap) + '/100 px'));
+      assert.equal(head.saved, accept ? 1 : 0);
+      if (accept) {
+        assert.deepEqual([...head.points], person.points);
+        await a.runMaskAction('undo');
+      }
+      assert.deepEqual([...head.points], erased);
+      assert.equal(person.saved + peer.saved, 0);
+    }
+  }
 });
 
 test('manual preview, cancellation, undo and no automatic hiding', async () => {
@@ -179,7 +252,7 @@ test('finishing an erase-only head edit fits remaining pixels and undo keeps the
   for (const mode of ['off', 'clip_new', 'cut_others']) {
     const a = load({ mode, fitHead: true });
     const head = mask('head', 100);
-    const person = mask('person', 90);
+    const person = mask('person', 75);
     const peer = mask('head', 95);
     a.set(head, person, peer);
     a.annotation.annotations.activatedStateID = head.clientID;
@@ -187,7 +260,8 @@ test('finishing an erase-only head edit fits remaining pixels and undo keeps the
     const erased = [0, 10, 5, 85, 0, 0, 99, 0];
     head.points = [...erased];
     await done;
-    assert.deepEqual([...head.points], [0, 10, 5, 75, 0, 0, 89, 0]);
+    assert.deepEqual([...head.points], [0, 10, 5, 60, 0, 0, 74, 0]);
+    assert.equal(a.prompts.length, 0);
     assert.equal(head.saved, 1);
     assert.equal(person.saved + peer.saved, 0);
     await a.runMaskAction('undo');
@@ -196,13 +270,13 @@ test('finishing an erase-only head edit fits remaining pixels and undo keeps the
 });
 
 test('a native mask edit identifies the edited head even when hover is elsewhere', async () => {
-  for (const clicked of [true, false]) {
+  for (const via of ['click', 'n', null]) {
     const a = load({ fitHead: true });
     const head = mask('head', 100);
-    const person = mask('person', 90);
+    const person = mask('person', 70);
     a.set(head, person);
     a.annotation.annotations.activatedStateID = person.clientID;
-    if (clicked) a.startFinish();
+    if (via) a.finish(via);
     const after = mask('head', 98).points;
     a.edited(head, after);
     head.points = after;
@@ -274,15 +348,17 @@ test('equal box and area with different erased pixels must be rejected and expla
   assert.match(a.messages.join(' '), /Khớp đầu/);
 });
 
-test('existing head finishes explain missing, ambiguous, weak and complete matches', async () => {
+test('existing head finishes explain missing, ambiguous, one-pixel and complete matches', async () => {
   for (const people of [[], [mask('person', 90), mask('person', 89)],
-    [mask('person', 30)], [mask('person', 65)], [mask('person', 100)]]) {
+    [mask('person', 30), mask('person', 26)], [mask('person', 1)], [mask('person', 100)]]) {
     const a = load({ fitHead: true });
     const head = mask('head', 100);
     a.set(head, ...people);
     a.edited(head, [...head.points]);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(head.saved, 0);
+    assert.equal(a.prompts.length, 0);
     assert.match(a.messages.join(' '), /Khớp đầu/);
+    assert.doesNotMatch(a.messages.join(' '), /80%/);
   }
 });

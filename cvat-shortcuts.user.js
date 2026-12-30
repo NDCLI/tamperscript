@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.6
+// @version      2.3.7
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Preserve / Overwrite / Free Draw (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -42,7 +42,7 @@
   const ANTISPILL_STORAGE_KEY = 'cvat-tools-antispill-settings-v1';
   const ANTISPILL_MAX_MASK_PIXELS = 40_000_000;
   const ANTISPILL_MODE_ORDER = ['clip_new', 'cut_others', 'off'];
-  const HEAD_HINT = 'Tự động loại bỏ phần mask đầu nằm ngoài đường viền người.';
+  const HEAD_HINT = 'Nhấn ✓ hoặc N để cắt phần đầu nằm ngoài mask người, kể cả khi độ khớp dưới 80%.';
   const ANTISPILL_MODE_META = {
     clip_new: {
       icon: '🛡', label: 'Preserve', color: '#08785a',
@@ -340,21 +340,24 @@
   }
 
   // A plan never writes to ObjectState. Check the combined loss against the original once.
-  function propose(plan, mask, next, originalSize) {
+  function propose(plan, mask, next, originalSize, { manualHead = false } = {}) {
     const kept = countMaskPixels(next);
     const removed = originalSize - kept;
     if (!removed) return false;
-    if (kept < 2 || removed * 100 > originalSize * antispillSettings.maxCutPercent) {
-      plan.warnings.push(mask.name + ' #' + mask.state.clientID + ' vượt giới hạn (' + removed + '/' + originalSize + ' px)');
+    const overLimit = removed * 100 > originalSize * antispillSettings.maxCutPercent;
+    if (kept < 2 || (overLimit && !manualHead)) {
+      plan.warnings.push(manualHead
+        ? 'Khớp đầu · Giữ nguyên head #' + mask.state.clientID + ' vì sau khi cắt chỉ còn ' + kept + ' px.'
+        : mask.name + ' #' + mask.state.clientID + ' vượt giới hạn (' + removed + '/' + originalSize + ' px)');
       return false;
     }
     const points = encodeGridToCvatPoints(next.data, next.width, next.height, next.left, next.top);
     if (!points) return false;
-    plan.edits.push({ ...snapshot(mask.state), next: points, removed, originalSize });
+    plan.edits.push({ ...snapshot(mask.state), next: points, removed, originalSize, overLimit });
     return true;
   }
 
-  function planHead(plan, head, people, report = false) {
+  function planHead(plan, head, people, { manualEdit = false } = {}) {
     const h = head.grid;
     const size = countMaskPixels(h);
     const group = groupID(head.state);
@@ -368,24 +371,29 @@
         best = person.grid;
       } else second = Math.max(second, overlap);
     }
-    if (!best || score === size || score * 2 < size) {
-      if (report) {
+    if (!best || score === size) {
+      if (manualEdit) {
         if (score === size && size) plan.status = 'Khớp đầu · Đầu đã nằm trọn trong mask người.';
         else if (!size) plan.warnings.push('Khớp đầu · Mask đầu rỗng.');
-        else if (score) plan.warnings.push('Khớp đầu · Chỉ khớp ' + Math.round(score * 100 / size) + '%, cần ít nhất 80%.');
         else if (group && !people.some(p => groupID(p.state) === group)) {
           plan.warnings.push('Khớp đầu · Không thấy person chồng lên đầu trong nhóm #' + group + '.');
         } else plan.warnings.push('Khớp đầu · Không thấy mask person đang hiện và chồng lên đầu.');
       }
       return;
     }
-    if (score * 100 < size * 80 || second * 10 >= score * 9 || (score - second) * 100 < size * 15) {
-      plan.warnings.push('Khớp đầu · Giữ nguyên head #' + head.state.clientID + ' (khớp ' + Math.round(score * 100 / size) + '%, ứng viên khác ' + Math.round(second * 100 / size) + '%). Cần khớp ≥80% và chênh ≥15 điểm %.');
+    // Only whole-frame alignment requires 80% coverage. A single matching
+    // person has no runner-up, so the lead rule must not impose a 15% floor.
+    if (!manualEdit && score * 100 < size * 80) {
+      plan.warnings.push('Giữ nguyên head #' + head.state.clientID + '. Căn chỉnh cả frame yêu cầu khớp ít nhất 80%.');
+      return;
+    }
+    if (second > 0 && (second * 10 >= score * 9 || (score - second) * 100 < size * 15)) {
+      plan.warnings.push('Khớp đầu · Giữ nguyên head #' + head.state.clientID + ' vì có hai người khớp gần bằng nhau (' + Math.round(score * 100 / size) + '% và ' + Math.round(second * 100 / size) + '%).');
       return;
     }
     const next = { ...h, data: new Uint8Array(h.data.length) };
     forOverlap(h, best, i => { next.data[i] = 1; });
-    propose(plan, head, next, size);
+    propose(plan, head, next, size, { manualHead: manualEdit });
   }
 
   function planEdit(states, state, previous) {
@@ -416,7 +424,7 @@
     // Fit the remaining head after both additive and subtractive edits. Never
     // use this head as a cutter or reintroduce any pixels erased by the user.
     if (fitting) {
-      planHead(plan, active, peers, true);
+      planHead(plan, active, peers, { manualEdit: true });
       return plan;
     }
 
@@ -691,8 +699,10 @@
         return;
       }
       const total = edits.reduce((n, e) => n + e.removed, 0);
-      if (action !== 'finish' || edits.length > 1 || edits.some(e => e.removed > e.originalSize * 0.4)) {
+      const overLimit = edits.some(e => e.overLimit);
+      if (action !== 'finish' || edits.length > 1 || overLimit || edits.some(e => e.removed > e.originalSize * 0.4)) {
         const summary = edits.slice(0, 12).map(e => e.name + ' #' + e.clientID + ' · bỏ ' + e.removed + '/' + e.originalSize + ' px');
+        if (overLimit) summary.push('Phần cần cắt vượt mức ' + ctx.cfg.maxCutPercent + '%. Chọn Hủy để giữ nguyên mask vừa sửa.');
         if (edits.length > 12) summary.push('… và ' + (edits.length - 12) + ' mask khác.');
         if (!window.confirm(['Job #' + ctx.jobID + ' · Frame ' + ctx.frame, ...summary, details,
           'Cắt ' + total + ' px trên ' + edits.length + ' mask?'].filter(Boolean).join('\n'))) return;
@@ -832,7 +842,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Thiết lập xử lý mask · 2.3.6';
+      title.textContent = 'Thiết lập xử lý mask · 2.3.7';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -860,7 +870,7 @@
 
       const fitBtn = cleanBtn.cloneNode(false);
       fitBtn.textContent = 'Căn chỉnh mask đầu';
-      fitBtn.title = 'Xem trước và căn chỉnh các mask đầu theo đường viền người trong frame này.';
+      fitBtn.title = 'Xem trước và căn chỉnh các mask đầu trong frame này. Chỉ áp dụng khi khớp ít nhất 80%.';
       fitBtn.onclick = () => void runMaskAction('heads');
       const fitLabel = document.createElement('label');
       const fitCheck = document.createElement('input');
@@ -960,7 +970,7 @@
       hint.style.cssText = 'font-size:10.5px;color:#94a3b8;line-height:1.35;';
       const ctx = context();
       hint.textContent = ctx
-        ? 'Job #' + ctx.jobID + ' · Frame ' + ctx.frame + ' · Mỗi mask được giới hạn theo tổng pixel cắt trong một thao tác. Đầu phải khớp ≥80%, chênh ≥15 điểm %. Các đối tượng vẫn hiển thị sau khi xử lý.'
+        ? 'Job #' + ctx.jobID + ' · Frame ' + ctx.frame + ' · Mốc 80% chỉ áp dụng cho nút Căn chỉnh mask đầu. Khi vẽ hoặc sửa đầu, bạn sẽ được hỏi trước nếu cần cắt quá 40% hoặc vượt mức đã đặt.'
         : 'Không xác nhận được job. Tạm dừng cắt mask.';
       pop.appendChild(hint);
     };
