@@ -7,8 +7,9 @@ class Element {
   closest() { return this.editing ? this : null; }
 }
 class HTMLElement extends Element {}
-function load(source, origin, hasRoot = true) {
+function load(source, origin, hasRoot = true, storage = {}) {
   const listeners = new Map();
+  const prompts = [];
   const classes = new Set();
   const styles = [];
   const root = {
@@ -32,12 +33,15 @@ function load(source, origin, hasRoot = true) {
     querySelectorAll: () => [],
   };
   vm.runInNewContext(source, {
-    location: { origin }, document,
-    MutationObserver: class {observe(){}}, XMLHttpRequest: class {}, window: { fetch() {}, addEventListener: register('window') }, Element, HTMLElement,
+    location: { origin, pathname: '/tasks/1/jobs/2' }, document,
+    localStorage: { getItem: key => JSON.stringify(storage[key] ?? null) },
+    MutationObserver: class {observe(){}}, XMLHttpRequest: class {},
+    window: { fetch() {}, addEventListener: register('window'), confirm(text) { prompts.push(text); return false; } },
+    Element, HTMLElement,
   });
   function fire(name, values = {}) {
     const event = {
-      key: '', code: '', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false,
+      type: name.split(':')[1], key: '', code: '', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false,
       target: new HTMLElement(), prevented: false,
       preventDefault() { this.prevented = true; },
       stopImmediatePropagation() { throw Error('Annotation event propagation was blocked'); },
@@ -46,7 +50,7 @@ function load(source, origin, hasRoot = true) {
     for (const callback of listeners.get(name) || []) callback(event);
     return event;
   }
-  return { listeners, styles, root, document, fire };
+  return { listeners, styles, root, document, fire, prompts };
 }
 
 const fixed = fs.readFileSync(require('node:path').join(__dirname, 'cvat-shortcuts.user.js'), 'utf8');
@@ -96,4 +100,34 @@ assert.equal(early.styles.length, 0);
 early.document.documentElement = early.root;
 early.fire('document:DOMContentLoaded');
 assert.equal(early.styles.length, 1, 'Style installs when document root becomes available');
+
+// Frame shortcuts work without a brush toolbox. Cancel the preview so no data is saved.
+function checkHeadShortcut(settings, key) {
+  const job = load(fixed, 'https://app.cvat.ai', true, { 'cvat-shortcuts-mask-settings-v1': settings });
+  const mask = (clientID, name, size) => ({ shapeType: 'mask', clientID, frame: 1,
+    label: { name }, points: [0, size, 0, 0, size - 1, 0] });
+  const states = [mask(1, 'head', 100), mask(2, 'person', 90)];
+  const annotation = { annotations: { states }, job: { instance: { id: 2 } }, player: { frame: { number: 1 } } };
+  const store = { getState: () => ({ annotation }), dispatch() {} };
+  job.root.__reactContainer$mock = { memoizedProps: { store } };
+  job.document.querySelector = selector => selector === '#root' || selector.includes('#cvat_canvas_wrapper') ? job.root : null;
+  const press = (letter, opts = {}) => job.fire('window:keydown', {
+    altKey: true, key: letter.toLowerCase(), code: 'Key' + letter, stopImmediatePropagation() {}, ...opts,
+  });
+  assert.equal(press('H', { target: new HTMLElement(true) }).prevented, false);
+  assert.equal(press('H', { isComposing: true }).prevented, false);
+  press('H', { repeat: true });
+  if (key !== 'H') assert.equal(press('H').prevented, false);
+  assert.equal(job.prompts.length, 0);
+  if (key) {
+    assert.equal(press(key).prevented, true);
+    assert.equal(job.prompts.length, 1);
+    assert.match(job.prompts[0], /head #1 .*10\/100 px/);
+  }
+}
+checkHeadShortcut({}, 'H');
+checkHeadShortcut({ 'fit-heads': 'Alt+J' }, 'J');
+checkHeadShortcut({ 'fit-heads': '' }, null);
+checkHeadShortcut({ brush: 'Alt+H' }, null);
+console.log('PASS: head alignment shortcut, saved bindings, cancellation, repeat, editable and composition guards.');
 console.log('PASS: host matching; blocked selection/context menu/Ctrl+A; editable and Alt exceptions; Alt release/blur; Edit mask double click; early DOM startup. Simulated events only.');

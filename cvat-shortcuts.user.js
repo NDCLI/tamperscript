@@ -798,6 +798,7 @@
   }, true);
   window.addEventListener('pointerdown', cancelPendingFinish, true);
   const cleanCurrentFrameMasks = () => runMaskAction('clean');
+  const fitCurrentFrameHeads = () => runMaskAction('heads');
   const undoLastAntispillCut = () => runMaskAction('undo');
 
   function saveAntispillSettings(next) {
@@ -900,14 +901,23 @@
 
       const fitBtn = cleanBtn.cloneNode(false);
       fitBtn.textContent = 'Căn chỉnh mask đầu';
+      const fitKey = maskSettings['fit-heads'];
+      if (fitKey) {
+        const key = document.createElement('kbd');
+        key.textContent = fitKey;
+        key.style.cssText = 'margin-left:8px;padding:1px 5px;border:1px solid currentColor;border-radius:4px;font:11px "Segoe UI",sans-serif;';
+        fitBtn.appendChild(key);
+        fitBtn.setAttribute('aria-keyshortcuts', fitKey.replace('Ctrl+', 'Control+'));
+      }
       fitBtn.title = 'Xem trước và căn chỉnh các mask đầu trong frame này. Chỉ áp dụng khi khớp ít nhất 80%.';
-      fitBtn.onclick = () => void runMaskAction('heads');
+      fitBtn.onclick = () => void fitCurrentFrameHeads();
       const fitLabel = document.createElement('label');
       const fitCheck = document.createElement('input');
       fitCheck.type = 'checkbox';
+      fitCheck.id = 'cvat-auto-fit-head';
       fitCheck.checked = !!antispillSettings.fitHead;
       fitCheck.onchange = () => saveAntispillSettings({ ...antispillSettings, fitHead: fitCheck.checked });
-      fitLabel.title = HEAD_HINT;
+      fitLabel.title = HEAD_HINT + (maskSettings['toggle-fit'] ? ' Bật/tắt bằng ' + maskSettings['toggle-fit'] + '.' : '');
       fitLabel.append(fitCheck, ' Tự khớp đầu khi vẽ hoặc sửa mask đầu hay người, kể cả ở chế độ Free Draw.');
       pop.append(fitBtn, fitLabel);
 
@@ -1440,6 +1450,8 @@
     ['form', 'Đổi Circle / Square', 'Alt+Q'],
     ['rectangle', 'Draw rectangle', ''],
     ['clean-frame', 'Xử lý chồng lấn', ''],
+    ['fit-heads', 'Căn chỉnh mask đầu', 'Alt+H'],
+    ['toggle-fit', 'Bật/tắt tự khớp đầu', ''],
   ];
   const maskDefaults = Object.fromEntries(maskActions.map(([id, , key]) => [id, key]));
   let maskSettings = { ...maskDefaults };
@@ -1451,6 +1463,12 @@
       }
     }
   } catch (error) { console.warn('[CVAT] Không đọc được cấu hình mask:', error); }
+  // Leave an existing custom binding in place when upgrading from older versions.
+  const fitKey = maskSettings['fit-heads'];
+  if (fitKey && (shortcuts.some(item => item.shortcut === fitKey) ||
+      maskActions.some(([id]) => id !== 'fit-heads' && maskSettings[id] === fitKey))) {
+    maskSettings['fit-heads'] = '';
+  }
 
   function openSettings() {
     if (document.getElementById('cvat-shortcut-settings')) return;
@@ -1509,7 +1527,7 @@
     function render() {
       table.replaceChildren();
       const maskTitle = document.createElement('h3'); maskTitle.textContent = 'Edit mask / DPM'; maskTitle.style.cssText = 'font-size:16px;margin:18px 0 8px'; table.appendChild(maskTitle);
-      const note = document.createElement('p'); note.textContent = 'Các phím mask dùng khi thanh mask mở. Draw rectangle dùng trong màn hình annotation. Gán bằng bàn phím; xóa bằng Backspace/Delete. Nhấn Alt+M hoặc nhấp vào nút trên thanh công cụ để đổi chế độ xử lý mask.'; note.className = 'shortcut-help'; table.appendChild(note);
+      const note = document.createElement('p'); note.textContent = 'Các phím vẽ chỉ dùng khi thanh mask mở. Bạn có thể căn chỉnh đầu, xử lý chồng lấn và bật/tắt tự khớp ngay trên màn hình annotation. Nhấn Alt+M để đổi chế độ, Backspace hoặc Delete để xóa phím đã gán.'; note.className = 'shortcut-help'; table.appendChild(note);
       for (const [id, label] of maskActions) {
         const line = document.createElement('div'); line.className = 'shortcut-row'; line.style.gridTemplateColumns = '1fr 160px';
         const text = document.createElement('span'); text.textContent = label;
@@ -1765,15 +1783,26 @@
     if (event.isComposing || event.target === document) return;
 
     if (document.getElementById('cvat-shortcut-settings') || handleTabLock(event)) return;
-    const cleanFrameKey = maskSettings['clean-frame'];
-    if (cleanFrameKey && cleanFrameKey === keyName(event)) {
-      if (isEditing(event.target) || !document.querySelector('.cvat-objects-sidebar')) return;
+    const key = keyName(event);
+    const frameAction = key && ['clean-frame', 'fit-heads', 'toggle-fit'].find(id => maskSettings[id] === key);
+    if (frameAction) {
+      if (isEditing(event.target) || !document.querySelector('.cvat-objects-sidebar, #cvat_canvas_wrapper') ||
+          [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], .ant-modal')].some(isVisible)) return;
       event.preventDefault(); event.stopImmediatePropagation();
-      if (event.type === 'keydown' && !event.repeat) void cleanCurrentFrameMasks();
+      if (event.type !== 'keydown' || event.repeat) return;
+      if (frameAction === 'clean-frame') void cleanCurrentFrameMasks();
+      else if (frameAction === 'fit-heads') void fitCurrentFrameHeads();
+      else {
+        const fitHead = !antispillSettings.fitHead;
+        saveAntispillSettings({ ...antispillSettings, fitHead });
+        const checkbox = document.getElementById('cvat-auto-fit-head');
+        if (checkbox) checkbox.checked = fitHead;
+        showAntispillToast(fitHead ? 'Đã bật tự khớp đầu.' : 'Đã tắt tự khớp đầu.', 'info', 1800);
+      }
       return;
     }
     const rectKey = maskSettings.rectangle;
-    if (rectKey && rectKey === keyName(event)) {
+    if (rectKey && rectKey === key) {
       if (isEditing(event.target)) return;
       const control = document.querySelector('.cvat-draw-rectangle-control:not(.cvat-disabled-canvas-control)');
       if (!control) return;
@@ -1782,7 +1811,7 @@
       return;
     }
     const toolbox = [...document.querySelectorAll('.cvat-brush-tools-toolbox')].find(isVisible);
-    const action = toolbox && maskActions.find(([id]) => maskSettings[id] && maskSettings[id] === keyName(event));
+    const action = toolbox && maskActions.find(([id]) => maskSettings[id] && maskSettings[id] === key);
     const inSize = event.target instanceof Element && event.target.closest('.cvat-brush-tools-brush-size');
     if (action && (!isEditing(event.target) || inSize)) {
       const [id] = action;
@@ -1799,7 +1828,7 @@
     }
 
     if (isEditing(event.target) || !document.querySelector('.cvat-objects-sidebar')) return;
-    const mapping = shortcuts.find(item => item.shortcut === keyName(event));
+    const mapping = shortcuts.find(item => item.shortcut === key);
     if (!mapping) return;
     if (mapping.type === 'name') {
       event.preventDefault();
