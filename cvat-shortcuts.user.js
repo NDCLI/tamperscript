@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.9
+// @version      2.3.10
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Preserve / Overwrite / Free Draw (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -16,10 +16,11 @@
 (() => {
   'use strict';
 
-  // Chỉ chạy trên hai server nội bộ và CVAT Online.
-  if (![
+  const internalCVAT = [
     'http://10.43.2.147:8080',
     'http://10.43.2.12:8080',
+  ].includes(location.origin);
+  if (!internalCVAT && ![
     'https://app.cvat.ai',
     'https://author-enclosed-backing-indication.trycloudflare.com',
   ].includes(location.origin)) return;
@@ -79,6 +80,7 @@
   ];
   const DEFAULT_ANTISPILL_SETTINGS = {
     rulesVersion: 3,
+    fastBrush: true,
     fitHead: true,
     mode: 'clip_new', // 'clip_new' | 'cut_others' | 'off'
     allowedPairs: [...DEFAULT_ALLOWED_OVERLAP_PAIRS],
@@ -100,6 +102,7 @@
       const upgrade = (raw.rulesVersion ?? 0) < DEFAULT_ANTISPILL_SETTINGS.rulesVersion;
       const settings = {
         rulesVersion: DEFAULT_ANTISPILL_SETTINGS.rulesVersion,
+        fastBrush: raw.fastBrush !== false,
         fitHead: upgrade || raw.fitHead !== false,
         mode: ANTISPILL_MODE_ORDER.includes(raw.mode) && !(upgrade && raw.mode === 'off')
           ? raw.mode : DEFAULT_ANTISPILL_SETTINGS.mode,
@@ -200,6 +203,113 @@
       }
     }
     return null;
+  }
+
+  // CVAT 2.57 redraws every Fabric object both when the marker moves and
+  // when a stamp is added. Reuse the lower canvas for the committed prefix.
+  // The original objects, final toCanvasElement export and input events stay native.
+  let brushPreview = null;
+  function disableBrushPreview() {
+    const preview = brushPreview;
+    brushPreview = null;
+    if (preview) preview.detach();
+  }
+
+  function installBrushPreview(handler) {
+    const canvas = handler?.canvas;
+    if (!internalCVAT || !antispillSettings.fastBrush || !canvas || brushPreview?.canvas === canvas ||
+        typeof handler.renderDrawnObject === 'function' || !Array.isArray(handler.drawnObjects) ||
+        !canvas.contextContainer || !canvas.contextTop || !Array.isArray(canvas.viewportTransform) ||
+        canvas.selection !== false || !['renderAll', 'clearContext', 'size', 'on', 'off'].every(k => typeof canvas[k] === 'function')) return;
+    disableBrushPreview();
+    const nativeRender = canvas.renderAll;
+    let prefix = null;
+    let cursor = null;
+
+    function reset() {
+      prefix = null;
+      if (cursor && canvas.contextTop) canvas.clearContext(canvas.contextTop);
+      cursor = null;
+    }
+    function invalidate(event) {
+      // CVAT also renders to a separate export canvas to check for empty masks.
+      if (event?.ctx === canvas.contextContainer) reset();
+    }
+    function paint(ctx, objects, from) {
+      ctx.save();
+      try {
+        ctx.imageSmoothingEnabled = canvas.imageSmoothingEnabled;
+        ctx.transform(...canvas.viewportTransform);
+        for (let i = from; i < objects.length; i++) objects[i].render(ctx);
+      } finally { ctx.restore(); }
+    }
+    function renderPreview() {
+      const list = handler.drawnObjects;
+      const marker = handler.brushMarker;
+      const lower = canvas.contextContainer;
+      const upper = canvas.contextTop;
+      if ((!handler.isDrawing && !handler.isEditing) || handler.isInsertion || handler.isPolygonDrawing ||
+          !['brush', 'eraser'].includes(handler.tool?.type) || !marker || !lower || !upper ||
+          canvas.size() !== list.length + 1 || canvas.getActiveObject?.()) {
+        reset();
+        return nativeRender.call(canvas);
+      }
+      try {
+        canvas.cancelRequestedRender?.();
+        const transform = canvas.viewportTransform;
+        if (!prefix || prefix.list !== list || prefix.count > list.length ||
+            (prefix.count && prefix.last !== list[prefix.count - 1]) ||
+            prefix.width !== lower.canvas.width || prefix.height !== lower.canvas.height ||
+            !prefix.transform.every((v, i) => v === transform[i])) {
+          reset();
+          canvas.clearContext(lower);
+          canvas.calcViewportBoundaries?.();
+          prefix = { list, count: 0, width: lower.canvas.width, height: lower.canvas.height, transform: [...transform] };
+        }
+        if (list.length > prefix.count) {
+          paint(lower, list, prefix.count);
+          prefix.count = list.length;
+          prefix.last = list[list.length - 1];
+        }
+        if (!cursor || cursor.marker !== marker || cursor.x !== marker.left || cursor.y !== marker.top) {
+          canvas.clearContext(upper);
+          paint(upper, [marker], 0);
+          cursor = { marker, x: marker.left, y: marker.top };
+        }
+        return canvas;
+      } catch (error) {
+        // A different Fabric implementation must not interrupt a gesture.
+        detach();
+        console.warn('[CVAT] Đã trở về cách vẽ gốc.', error);
+        return nativeRender.call(canvas);
+      }
+    }
+    function detach() {
+      if (canvas.renderAll === renderPreview) canvas.renderAll = nativeRender;
+      canvas.off('before:render', invalidate);
+      canvas.off('canvas:cleared', reset);
+      reset();
+    }
+    canvas.on('before:render', invalidate);
+    canvas.on('canvas:cleared', reset);
+    canvas.renderAll = renderPreview;
+    brushPreview = { canvas, detach() {
+      detach();
+      if (canvas.lowerCanvasEl?.isConnected) nativeRender.call(canvas);
+    } };
+  }
+
+  if (internalCVAT) {
+    const prepareBrush = event => {
+      if (!antispillSettings.fastBrush || !(event.target instanceof Element) ||
+          !event.target.closest('.cvat_masks_canvas_wrapper') ||
+          event.target === brushPreview?.canvas.upperCanvasEl) return;
+      const instance = findCvatReduxStore()?.getState()?.annotation?.canvas?.instance;
+      const handler = instance?.view?.masksHandler;
+      if (handler?.canvas?.upperCanvasEl === event.target) installBrushPreview(handler);
+    };
+    document.addEventListener('pointerover', prepareBrush, true);
+    document.addEventListener('pointerdown', prepareBrush, true);
   }
 
   function decodeMaskFromPoints(pts) {
@@ -873,7 +983,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Thiết lập xử lý mask · 2.3.9';
+      title.textContent = 'Thiết lập xử lý mask · 2.3.10';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -881,6 +991,21 @@
       closeBtn.onclick = () => { pop.remove(); antispillPopoverEl = null; };
       header.append(title, closeBtn);
       pop.appendChild(header);
+
+      if (internalCVAT) {
+        const speed = document.createElement('label');
+        speed.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;';
+        speed.title = 'Chỉ vẽ thêm nét mới khi kéo chuột. Tắt để dùng cách hiển thị gốc của CVAT.';
+        const check = document.createElement('input');
+        check.type = 'checkbox';
+        check.checked = antispillSettings.fastBrush;
+        check.onchange = () => {
+          saveAntispillSettings({ ...antispillSettings, fastBrush: check.checked });
+          if (!check.checked) disableBrushPreview();
+        };
+        speed.append(check, ' Tăng tốc Brush và Eraser');
+        pop.appendChild(speed);
+      }
 
       const actions = document.createElement('div');
       actions.style.cssText = 'display:flex;gap:6px;';
@@ -1660,6 +1785,7 @@
       installSettingsButton();
       if (location.pathname !== lastPath) {
         lastPath = location.pathname;
+        disableBrushPreview();
         cancelPendingFinish();
         lastCutUndo = null;
         if (antispillPopoverEl) {
