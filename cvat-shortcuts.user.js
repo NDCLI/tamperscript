@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.11
+// @version      2.3.12
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Preserve / Overwrite / Free Draw (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -81,7 +81,7 @@
   const DEFAULT_ANTISPILL_SETTINGS = {
     rulesVersion: 3,
     fastBrush: true,
-    includeBrushRim: true,
+    includeEraserRim: true,
     fitHead: true,
     mode: 'clip_new', // 'clip_new' | 'cut_others' | 'off'
     allowedPairs: [...DEFAULT_ALLOWED_OVERLAP_PAIRS],
@@ -104,7 +104,7 @@
       const settings = {
         rulesVersion: DEFAULT_ANTISPILL_SETTINGS.rulesVersion,
         fastBrush: raw.fastBrush !== false,
-        includeBrushRim: raw.includeBrushRim !== false,
+        includeEraserRim: (raw.includeEraserRim ?? raw.includeBrushRim) !== false,
         fitHead: upgrade || raw.fitHead !== false,
         mode: ANTISPILL_MODE_ORDER.includes(raw.mode) && !(upgrade && raw.mode === 'off')
           ? raw.mode : DEFAULT_ANTISPILL_SETTINGS.mode,
@@ -238,10 +238,10 @@
   // CVAT 2.57 saves every nonzero alpha as foreground. A partially transparent
   // eraser edge therefore looks erased, but survives the conversion to RLE.
   // Rasterize the cursor once in image pixels, including its white outline.
-  const brushTips = new Map();
-  function brushTip(round, diameter, color) {
-    const key = [round, diameter, color].join(':');
-    if (brushTips.has(key)) return brushTips.get(key);
+  const eraserTips = new Map();
+  function eraserTip(round, diameter) {
+    const key = round ? diameter : -diameter;
+    if (eraserTips.has(key)) return eraserTips.get(key);
     const marker = document.createElement('canvas');
     marker.width = marker.height = diameter;
     const ctx = marker.getContext('2d');
@@ -262,38 +262,32 @@
       if (data[i]) data[i] = Math.max(80, data[i]);
     }
     ctx.putImageData(image, 0, 0);
-    const ink = document.createElement('canvas');
-    ink.width = ink.height = diameter;
-    const pixels = ink.getContext('2d');
+    const eraser = document.createElement('canvas');
+    eraser.width = eraser.height = diameter;
     for (let i = 3; i < data.length; i += 4) if (data[i]) data[i] = 255;
-    pixels.putImageData(image, 0, 0);
-    pixels.globalCompositeOperation = 'source-in';
-    pixels.fillStyle = color;
-    pixels.fillRect(0, 0, diameter, diameter);
-    const tip = { marker, ink };
-    if (brushTips.size >= 8) brushTips.delete(brushTips.keys().next().value);
-    brushTips.set(key, tip);
+    eraser.getContext('2d').putImageData(image, 0, 0);
+    const tip = { marker, eraser };
+    if (eraserTips.size >= 8) eraserTips.delete(eraserTips.keys().next().value);
+    eraserTips.set(key, tip);
     return tip;
   }
 
   // Fabric calls this same per-object renderer for the preview and the native
   // export. No frame processing, store update or mask replacement is involved.
-  function renderBrushPixels(ctx) {
+  function renderEraserPixels(ctx) {
     if (!this.visible) return;
     const line = this.type === 'line';
     const round = line ? this.strokeLineCap === 'round' : this.type === 'circle';
     const width = line ? (round ? 2 * Math.round(this.strokeWidth / 2) : this.strokeWidth) : this.width;
-    const erase = this.globalCompositeOperation === 'destination-out';
-    const cursor = !erase && this.globalCompositeOperation !== 'xor';
-    const color = erase || cursor ? '#000' : (line ? this.stroke : this.fill);
-    const tip = brushTip(round, Math.round(width) + 1, color);
+    const cursor = this.globalCompositeOperation !== 'destination-out';
+    const tip = eraserTip(round, Math.round(width) + 1);
     ctx.save();
     try {
       ctx.imageSmoothingEnabled = false;
       ctx.globalAlpha = cursor ? this.opacity : 1;
       ctx.globalCompositeOperation = this.globalCompositeOperation;
       if (!line) {
-        ctx.drawImage(cursor ? tip.marker : tip.ink, Math.round(this.left), Math.round(this.top));
+        ctx.drawImage(cursor ? tip.marker : tip.eraser, Math.round(this.left), Math.round(this.top));
       } else {
         // CVAT stores the two top-left stamp positions on each connecting line.
         // Both endpoints already have a dot. Fill any skipped pixels between them.
@@ -301,7 +295,7 @@
         const dx = Math.round(this.x2) - x, dy = Math.round(this.y2) - y;
         const steps = Math.max(Math.abs(dx), Math.abs(dy));
         for (let i = 1; i < steps; i++) {
-          ctx.drawImage(tip.ink, x + Math.round(dx * i / steps), y + Math.round(dy * i / steps));
+          ctx.drawImage(tip.eraser, x + Math.round(dx * i / steps), y + Math.round(dy * i / steps));
         }
       }
     } finally { ctx.restore(); }
@@ -309,7 +303,7 @@
 
   function installBrushPreview(handler) {
     const canvas = handler?.canvas;
-    if (!internalCVAT || (!antispillSettings.fastBrush && !antispillSettings.includeBrushRim) ||
+    if (!internalCVAT || (!antispillSettings.fastBrush && !antispillSettings.includeEraserRim) ||
         !canvas || brushPreview?.canvas === canvas ||
         typeof handler.renderDrawnObject === 'function' || !Array.isArray(handler.drawnObjects) ||
         !canvas.contextContainer || !canvas.contextTop || !Array.isArray(canvas.viewportTransform) ||
@@ -324,12 +318,17 @@
       strokeDots = 0;
     }
 
-    function prepareStamp({ target }) {
-      if (!antispillSettings.includeBrushRim || !target || handler.isInsertion || handler.isPolygonDrawing ||
-          !['brush', 'eraser'].includes(handler.tool?.type) ||
+    function prepareEraser({ target }) {
+      if (!antispillSettings.includeEraserRim || !target || handler.isInsertion || handler.isPolygonDrawing ||
           !['circle', 'rect', 'line'].includes(target.type) || target.evented || target.selectable) return;
       const marker = target === handler.brushMarker;
-      if (!marker && !['xor', 'destination-out'].includes(target.globalCompositeOperation)) return;
+      // Leave the brush marker, stamps and connectors on CVAT's native renderer.
+      // An existing eraser stroke keeps its own renderer after switching tools.
+      if (handler.tool?.type !== 'eraser') {
+        if (marker && target.render === renderEraserPixels) delete target.render;
+        return;
+      }
+      if (!marker && target.globalCompositeOperation !== 'destination-out') return;
       const size = target.type === 'line' ? target.strokeWidth : target.width;
       if (!Number.isFinite(size) || size <= 0 || size > 4096) return;
       // The first mouse-down can generate a line from the last hover point.
@@ -339,7 +338,7 @@
         target.render = () => {};
         return;
       }
-      target.render = renderBrushPixels;
+      target.render = renderEraserPixels;
     }
     function reset() {
       prefix = null;
@@ -358,7 +357,7 @@
         for (let i = from; i < objects.length; i++) {
           const object = objects[i];
           // Leave connecting lines at native size: diagonal strokes can round differently.
-          if (object.render !== renderBrushPixels && ctx === canvas.contextContainer &&
+          if (object.render !== renderEraserPixels && ctx === canvas.contextContainer &&
               object.objectCaching && !object.shadow && !object.clipPath &&
               !object.stroke && (object.type === 'circle' || object.type === 'rect') &&
               !Object.hasOwn(object, '_limitCacheSize') && typeof object._limitCacheSize === 'function') {
@@ -416,8 +415,8 @@
     function detach() {
       if (canvas.renderAll === renderPreview) canvas.renderAll = nativeRender;
       canvas.off('mouse:down:before', startStroke);
-      canvas.off('object:added', prepareStamp);
-      if (handler.brushMarker?.render === renderBrushPixels) delete handler.brushMarker.render;
+      canvas.off('object:added', prepareEraser);
+      if (handler.brushMarker?.render === renderEraserPixels) delete handler.brushMarker.render;
       // Keep already drawn strokes unchanged when preferences change mid-edit.
       canvas.off('before:render', invalidate);
       canvas.off('canvas:cleared', reset);
@@ -426,10 +425,10 @@
       }
       reset();
     }
-    if (antispillSettings.includeBrushRim) {
+    if (antispillSettings.includeEraserRim) {
       canvas.on('mouse:down:before', startStroke);
-      canvas.on('object:added', prepareStamp);
-      prepareStamp({ target: handler.brushMarker });
+      canvas.on('object:added', prepareEraser);
+      prepareEraser({ target: handler.brushMarker });
     }
     if (antispillSettings.fastBrush) {
       canvas.on('before:render', invalidate);
@@ -444,7 +443,7 @@
 
   if (internalCVAT) {
     const prepareBrush = event => {
-      if ((!antispillSettings.fastBrush && !antispillSettings.includeBrushRim) || !(event.target instanceof Element) ||
+      if ((!antispillSettings.fastBrush && !antispillSettings.includeEraserRim) || !(event.target instanceof Element) ||
           !event.target.closest('.cvat_masks_canvas_wrapper') ||
           event.target === brushPreview?.canvas.upperCanvasEl) return;
       const instance = findCvatReduxStore()?.getState()?.annotation?.canvas?.instance;
@@ -1126,7 +1125,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Thiết lập xử lý mask · 2.3.11';
+      title.textContent = 'Thiết lập xử lý mask · 2.3.12';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -1138,7 +1137,7 @@
       if (internalCVAT) {
         for (const [key, label, hint] of [
           ['fastBrush', 'Tăng tốc Brush và Eraser', 'Chỉ vẽ thêm nét mới khi kéo chuột.'],
-          ['includeBrushRim', 'Vẽ và xóa cả viền trắng của bút', 'Áp dụng cho nét mới ở mọi cỡ bút. Vùng tác động rộng hơn số đo trong CVAT.'],
+          ['includeEraserRim', 'Xóa cả viền trắng của bút tẩy', 'Áp dụng cho Eraser ở mọi kích cỡ. Brush giữ nguyên nét vẽ của CVAT.'],
         ]) {
           const row = document.createElement('label');
           row.style.cssText = 'display:flex;align-items:center;gap:6px;cursor:pointer;';

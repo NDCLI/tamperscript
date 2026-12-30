@@ -133,9 +133,10 @@ console.log('PASS: head alignment shortcut, saved bindings, cancellation, repeat
 
 // The preview is scoped to the legacy internal mask layer. Re-render only
 // new objects until a stroke is replaced, the canvas changes or CVAT clears it.
-function brushFixture(origin, { enabled = true, modern = false, rim = true } = {}) {
+function brushFixture(origin, { enabled = true, modern = false, rim = true, legacyRim } = {}) {
   const app = load(fixed, origin, true, {
-    'cvat-tools-antispill-settings-v1': { rulesVersion: 3, fastBrush: enabled, includeBrushRim: rim },
+    'cvat-tools-antispill-settings-v1': { rulesVersion: 3, fastBrush: enabled,
+      ...(legacyRim === undefined ? { includeEraserRim: rim } : { includeBrushRim: legacyRim }) },
   });
   const target = new HTMLElement();
   target.closest = selector => selector === '.cvat_masks_canvas_wrapper' ? target : null;
@@ -199,6 +200,8 @@ for (const origin of [cloud, 'https://author-enclosed-backing-indication.tryclou
 for (const enabled of [true, false]) {
   const origin = 'http://10.43.2.147:8080';
   assert.equal(brushFixture(origin, { enabled, rim: false }).events.has('object:added'), false);
+  assert.equal(brushFixture(origin, { enabled, legacyRim: false }).events.has('object:added'), false);
+  assert.equal(brushFixture(origin, { enabled, legacyRim: true }).events.has('object:added'), true);
   const { handler, events, document } = brushFixture(origin, { enabled });
   document.createElement = () => {
     const surface = {};
@@ -215,21 +218,32 @@ for (const enabled of [true, false]) {
   const ctx = { save() {}, restore() {}, drawImage(bitmap, x, y) { draws.push({ bitmap, x, y }); } };
   for (const [type, size] of [['circle', 2], ['rect', 10], ['circle', 100]]) {
     const shape = { type, width: size, left: 9.7, top: 11.3, visible: true, opacity: 0.75 };
+    handler.tool.type = 'eraser';
     handler.brushMarker = { ...shape, globalCompositeOperation: 'source-over' };
     add(handler.brushMarker);
     handler.brushMarker.render(ctx);
     const cursor = draws.pop();
     assert.equal(cursor.bitmap.width, size + 1);
-    for (const op of ['destination-out', 'xor']) {
-      const dot = { ...shape, globalCompositeOperation: op, fill: 'rgba(255,0,0,0.5)' };
-      add(dot);
-      dot.render(ctx);
-      const ink = draws.pop();
-      assert.deepEqual([ink.x, ink.y, ink.bitmap.width], [cursor.x, cursor.y, cursor.bitmap.width]);
-      assert.deepEqual(ink.bitmap.alpha, [0, 255, 255]);
-      assert.equal(ctx.globalCompositeOperation, op);
+    const erase = { ...shape, globalCompositeOperation: 'destination-out' };
+    add(erase);
+    const nativeRender = () => {};
+    const brush = { ...shape, globalCompositeOperation: 'xor', render: nativeRender };
+    add(brush);
+    assert.equal(brush.render, nativeRender, 'never change a paint stamp, even before tool state catches up');
+    handler.tool.type = 'brush';
+    handler.brushMarker = { ...shape, globalCompositeOperation: 'source-over', render: nativeRender };
+    for (const object of [handler.brushMarker, brush, { ...brush, type: 'line', strokeWidth: size }]) {
+      add(object);
+      assert.equal(object.render, nativeRender);
     }
+    // A later render/export while using Brush must still replay the earlier eraser.
+    erase.render(ctx);
+    const ink = draws.pop();
+    assert.deepEqual([ink.x, ink.y, ink.bitmap.width], [cursor.x, cursor.y, cursor.bitmap.width]);
+    assert.deepEqual(ink.bitmap.alpha, [0, 255, 255]);
+    assert.equal(ctx.globalCompositeOperation, 'destination-out');
   }
+  handler.tool.type = 'eraser';
   events.get('mouse:down:before')();
   const line = { type: 'line', strokeWidth: 1, x1: 0, x2: 7, y1: 1, y2: 1, visible: true, globalCompositeOperation: 'destination-out' };
   add(line);
@@ -239,6 +253,6 @@ for (const enabled of [true, false]) {
   add(polygon);
   assert.equal(polygon.render, undefined);
 }
-console.log('PASS: solid brush and eraser coverage through the outer rim, independent of preview acceleration.');
+console.log('PASS: native brush and solid eraser rim after tool changes, with acceleration on or off.');
 console.log('PASS: brush preview host scope, opt-out, native fallback, cursor, append, resize and reset.');
 console.log('PASS: host matching; blocked selection/context menu/Ctrl+A; editable and Alt exceptions; Alt release/blur; Edit mask double click; early DOM startup. Simulated events only.');
