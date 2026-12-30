@@ -233,3 +233,56 @@ test('an edit must match the explicit head and final geometry before fitting', a
     assert.equal(first.saved + other.saved + person.saved, 0, scenario);
   }
 });
+
+test('matches the canvas edit after CVAT trims empty borders from its RLE', async () => {
+  const a = load({ fitHead: true });
+  // The edited 10x2 mask starts at (11, 21), with an erased pixel in the top row.
+  const head = mask('head', 1, 0, { points: [0, 24, 10, 21, 21, 22] });
+  const person = mask('person', 1, 0, { points: [0, 18, 11, 21, 19, 22] });
+  a.set(head, person);
+  a.startFinish();
+  // Canvas has a 12x4 padded box; the stored mask contains the same 19 pixels.
+  a.edited(head, [13, 4, 1, 5, 2, 10, 13, 10, 20, 21, 23]);
+  head.points = [0, 4, 1, 15, 11, 21, 20, 22];
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(head.saved, 1, a.messages.join(' '));
+  assert.deepEqual([...head.points], [0, 4, 1, 13, 11, 21, 19, 22]);
+  assert.equal(person.saved, 0);
+  await a.runMaskAction('undo');
+  assert.deepEqual([...head.points], [0, 4, 1, 15, 11, 21, 20, 22]);
+});
+
+test('a finishing event for an already committed head still triggers a single fit', async () => {
+  const a = load({ fitHead: true, mode: 'off' });
+  const head = mask('head', 98);
+  const person = mask('person', 90);
+  a.set(head, person);
+  a.edited(head, [...head.points]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(head.saved, 1);
+  assert.deepEqual([...head.points], person.points);
+});
+
+test('equal box and area with different erased pixels must be rejected and explained', async () => {
+  const a = load({ fitHead: true });
+  const head = mask('head', 100);
+  a.set(head, mask('person', 90));
+  a.edited(head, [0, 22, 1, 77, 0, 0, 99, 0]);
+  head.points = [0, 23, 1, 76, 0, 0, 99, 0];
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(head.saved, 0);
+  assert.match(a.messages.join(' '), /Khớp đầu/);
+});
+
+test('existing head finishes explain missing, ambiguous, weak and complete matches', async () => {
+  for (const people of [[], [mask('person', 90), mask('person', 89)],
+    [mask('person', 30)], [mask('person', 65)], [mask('person', 100)]]) {
+    const a = load({ fitHead: true });
+    const head = mask('head', 100);
+    a.set(head, ...people);
+    a.edited(head, [...head.points]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(head.saved, 0);
+    assert.match(a.messages.join(' '), /Khớp đầu/);
+  }
+});

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.5
+// @version      2.3.6
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Preserve / Overwrite / Free Draw (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -354,7 +354,7 @@
     return true;
   }
 
-  function planHead(plan, head, people) {
+  function planHead(plan, head, people, report = false) {
     const h = head.grid;
     const size = countMaskPixels(h);
     const group = groupID(head.state);
@@ -368,9 +368,19 @@
         best = person.grid;
       } else second = Math.max(second, overlap);
     }
-    if (!best || score === size || score * 2 < size) return;
+    if (!best || score === size || score * 2 < size) {
+      if (report) {
+        if (score === size && size) plan.status = 'Khớp đầu · Đầu đã nằm trọn trong mask người.';
+        else if (!size) plan.warnings.push('Khớp đầu · Mask đầu rỗng.');
+        else if (score) plan.warnings.push('Khớp đầu · Chỉ khớp ' + Math.round(score * 100 / size) + '%, cần ít nhất 80%.');
+        else if (group && !people.some(p => groupID(p.state) === group)) {
+          plan.warnings.push('Khớp đầu · Không thấy person chồng lên đầu trong nhóm #' + group + '.');
+        } else plan.warnings.push('Khớp đầu · Không thấy mask person đang hiện và chồng lên đầu.');
+      }
+      return;
+    }
     if (score * 100 < size * 80 || second * 10 >= score * 9 || (score - second) * 100 < size * 15) {
-      plan.warnings.push('Kiểm tra head #' + head.state.clientID + ' (khớp ' + Math.round(score * 100 / size) + '%, ứng viên khác ' + Math.round(second * 100 / size) + '%)');
+      plan.warnings.push('Khớp đầu · Giữ nguyên head #' + head.state.clientID + ' (khớp ' + Math.round(score * 100 / size) + '%, ứng viên khác ' + Math.round(second * 100 / size) + '%). Cần khớp ≥80% và chênh ≥15 điểm %.');
       return;
     }
     const next = { ...h, data: new Uint8Array(h.data.length) };
@@ -381,8 +391,13 @@
   function planEdit(states, state, previous) {
     const plan = { edits: [], warnings: [] };
     const active = readMask(state);
-    if (!active || state.lock) return plan;
     const { mode, fitHead } = antispillSettings;
+    if (!active || state.lock) {
+      if (fitHead && state.label?.name?.trim().toLowerCase() === 'head') {
+        plan.warnings.push('Khớp đầu · Không đọc được mask đầu hoặc mask đang bị khóa.');
+      }
+      return plan;
+    }
     const fitting = fitHead && active.name === 'head';
     if (!fitting && mode === 'off') return plan;
     const peers = [];
@@ -401,7 +416,7 @@
     // Fit the remaining head after both additive and subtractive edits. Never
     // use this head as a cutter or reintroduce any pixels erased by the user.
     if (fitting) {
-      planHead(plan, active, peers);
+      planHead(plan, active, peers, true);
       return plan;
     }
 
@@ -498,6 +513,17 @@
     return Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]);
   }
 
+  // CVAT can trim empty rows/columns and rewrite runs when committing canvas.edited.
+  // Equality requires the exact same nonempty set of image coordinates, including holes.
+  function sameMaskPixels(a, b) {
+    if (samePoints(a, b)) return true;
+    const left = decodeMaskFromPoints(a);
+    const right = decodeMaskFromPoints(b);
+    if (!left || !right) return false;
+    const size = countMaskPixels(left);
+    return size > 0 && countMaskPixels(right) === size && countOverlapPixels(left, right) === size;
+  }
+
   function context() {
     const store = findCvatReduxStore();
     const ann = store?.getState()?.annotation;
@@ -539,7 +565,7 @@
   function verifiedState(ctx, item, undo) {
     const st = currentStates(ctx).find(s => s.clientID === item.clientID);
     if (!sameIdentity(st, item) || st.lock || !visibleMask(st) ||
-        !samePoints(st.points, undo ? item.next : item.points)) {
+        !sameMaskPixels(st.points, undo ? item.next : item.points)) {
       throw new Error('Mask #' + item.clientID + ' đã đổi, bị khóa hoặc đang ẩn.');
     }
     return st;
@@ -607,40 +633,61 @@
         // Only compare snapshots across an explicit brush finish, never on arbitrary Redux updates.
         const before = new Map(currentStates(ctx).map(st => [st.clientID, snapshot(st)]));
         const selected = ctx.store.getState().annotation.annotations.activatedStateID;
-        for (let attempt = 0; attempt < 12; attempt++) {
+        const reportSkip = (reason) => {
+          if (anchor?.edited || (ctx.cfg.fitHead && before.get(selected)?.name?.trim().toLowerCase() === 'head')) {
+            showAntispillToast('Khớp đầu · ' + reason, 'warn', 5500);
+          }
+        };
+        let mismatch = null;
+        for (let attempt = 0; attempt < (anchor?.edited ? 25 : 12); attempt++) {
           await wait(100);
-          if (anchor?.cancelled) return;
+          if (anchor?.cancelled) return reportSkip('Đã hủy do có thao tác khác trước khi CVAT cập nhật xong.');
           const states = currentStates(ctx);
           const changed = [];
           for (const st of states) {
             const old = before.get(st.clientID);
-            if (old && !sameIdentity(st, old)) return;
+            if (old && !sameIdentity(st, old)) return reportSkip('Có mask đã đổi nhãn, nhóm, khóa hoặc trạng thái hiển thị.');
             if (!old || !samePoints(st.points, old.points)) changed.push(st);
           }
-          if (!changed.length) continue;
-          if (changed.length !== 1) return;
-          const target = changed[0];
+          const edited = anchor?.edited;
+          if (!changed.length && !edited) continue;
+          if (changed.length > 1) return reportSkip('Nhiều mask cùng thay đổi. Không tự cắt.');
+          // The edit can already be present in the first snapshot. Only a native
+          // completion event may nominate a target without a Redux difference.
+          const target = changed[0] || states.find(st => st.clientID === edited.id);
+          if (!target) continue;
           const old = before.get(target.clientID);
           if (states.length !== before.size + (old ? 0 : 1) ||
-              (!old && target.serverID != null) || !visibleMask(target) || target.lock) return;
+              (!old && target.serverID != null) || !visibleMask(target) || target.lock) {
+            return reportSkip('Không xác nhận được mask vừa sửa hoặc mask đang khóa.');
+          }
           // The object under the cursor can differ from the one being edited.
           // Prefer CVAT's edit event, but only when its exact result has landed.
-          const edited = anchor?.edited;
           if (edited) {
-            if (!old || edited.id !== target.clientID || target.label.name.trim().toLowerCase() !== 'head') return;
-            if (!samePoints(target.points, edited.points)) continue;
-          } else if (old && Number.isInteger(selected) && selected !== target.clientID) return;
+            if (!old || edited.id !== target.clientID || target.label.name.trim().toLowerCase() !== 'head' ||
+                edited.frame !== ctx.frame || edited.serverID !== old.serverID) {
+              return reportSkip('Đối tượng đã thay đổi. Không tự cắt.');
+            }
+            const points = target.points;
+            if (mismatch && samePoints(points, mismatch)) continue;
+            if (!sameMaskPixels(points, edited.points)) {
+              mismatch = [...points];
+              continue;
+            }
+          } else if (old && Number.isInteger(selected) && selected !== target.clientID) {
+            return reportSkip('Không xác định được đầu vừa sửa.');
+          }
           plan = planEdit(states, target, old);
           break;
         }
-        if (!plan) return;
+        if (!plan) return reportSkip('Chưa xác nhận được nét sửa từ CVAT. Hãy thử Căn chỉnh mask đầu.');
       } else {
         plan = planFrame(currentStates(ctx), action === 'heads');
       }
       const { edits, warnings } = plan;
       const details = warnings.slice(0, 5).join('\n') + (warnings.length > 5 ? '\n… và ' + (warnings.length - 5) + ' cảnh báo khác.' : '');
       if (!edits.length) {
-        if (warnings.length || action !== 'finish') showAntispillToast(details || 'Không có mask phù hợp để cắt.', warnings.length ? 'warn' : 'info', 6000);
+        if (warnings.length || plan.status || action !== 'finish') showAntispillToast(details || plan.status || 'Không có mask phù hợp để cắt.', warnings.length ? 'warn' : 'info', warnings.length ? 6000 : 2400);
         return;
       }
       const total = edits.reduce((n, e) => n + e.removed, 0);
@@ -685,9 +732,15 @@
   document.addEventListener('canvas.edited', event => {
     if (!antispillSettings.fitHead || pendingFinish?.cancelled) return;
     const { state, points } = event.detail || {};
-    if (!state || !visibleMask(state) || state.lock || state.label.name.trim().toLowerCase() !== 'head' ||
-        !Array.isArray(points) || points.length < 5) return;
-    startFinish({ id: state.clientID, points: [...points] });
+    if (state?.shapeType !== 'mask' || state.label?.name?.trim().toLowerCase() !== 'head' ||
+        event.detail.operation === 'move') return;
+    if (!visibleMask(state) || state.lock || !Array.isArray(points) || points.length < 5) {
+      if (pendingFinish) cancelPendingFinish();
+      showAntispillToast('Khớp đầu · Mask đang ẩn, bị khóa hoặc chưa có dữ liệu hợp lệ.', 'warn');
+      return;
+    }
+    startFinish({ id: state.clientID, frame: state.frame ?? context()?.frame,
+      serverID: state.serverID ?? null, points: [...points] });
   }, true);
 
   document.addEventListener('click', event => {
@@ -779,7 +832,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Thiết lập xử lý mask · 2.3.5';
+      title.textContent = 'Thiết lập xử lý mask · 2.3.6';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
