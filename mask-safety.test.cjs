@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { test } = require('node:test');
-const { maskProblem } = require('./cvat-mask-guard.user.js');
+const { maskProblem, recoveryKey } = require('./cvat-mask-guard.user.js');
 
 const script = fs.readFileSync(require('node:path').join(__dirname, 'cvat-shortcuts.user.js'), 'utf8');
 const source = script.slice(0, script.indexOf('  // Chặn chọn chữ vô tình')) + `
@@ -49,6 +49,54 @@ function load(saved, origin = 'https://app.cvat.ai') {
 }
 
 let uid = 0;
+test('recovery identity includes job, frame, client, server and label', () => {
+  const state = { shapeType: 'mask', clientID: 4, serverID: 9, label: { id: 3 } };
+  const key = recoveryKey(1, 2, state);
+  for (const other of [recoveryKey(2, 2, state), recoveryKey(1, 3, state),
+    recoveryKey(1, 2, { ...state, clientID: 5 }), recoveryKey(1, 2, { ...state, serverID: 8 }),
+    recoveryKey(1, 2, { ...state, label: { id: 7 } })]) assert.notEqual(key, other);
+  assert.equal(recoveryKey(1, 2, { ...state, label: null }), null);
+});
+
+test('automatic recovery only restores a known invalid mask in the same frame', async () => {
+  const handlers = new Map();
+  let timer;
+  const valid = [0, 4, 0, 0, 1, 1];
+  const state = { shapeType: 'mask', clientID: 4, serverID: 9, label: { id: 3 }, points: [...valid],
+    saves: 0, async save() { this.saves++; } };
+  const ann = { player: { frame: { number: 2 } }, annotations: { states: [state] }, job: {
+    instance: { id: 1, annotations: { async get() { return [state]; } }, actions: { async get() { return []; } } },
+  } };
+  const store = { getState: () => ({ annotation: ann }), dispatch() {} };
+  const root = { '__reactContainer$test': { memoizedProps: { store } } };
+  const sandbox = {
+    location: { pathname: '/tasks/7/jobs/1' },
+    document: {
+      readyState: 'loading', body: { appendChild() {} },
+      addEventListener(name, fn) { if (!handlers.has(name)) handlers.set(name, []); handlers.get(name).push(fn); },
+      querySelector() { return root; }, getElementById() { return null; },
+      createElement() { return { style: {}, setAttribute() {}, remove() {} }; },
+    },
+    setTimeout(fn, ms) { if (ms === 700) timer = fn; }, clearTimeout() {}, setInterval() {},
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./cvat-mask-guard.user.js'), 'utf8'), sandbox);
+  handlers.get('canvas.editstart')[0]({ detail: { state } });
+  state.points = [0, 0, 0, 0];
+  const finish = () => {
+    for (const fn of handlers.get('canvas.edited')) fn({ type: 'canvas.edited',
+      detail: { state, points: valid }, stopImmediatePropagation() {} });
+    timer();
+  };
+  ann.player.frame.number = 3;
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.saves, 0);
+  ann.player.frame.number = 2;
+  finish();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.saves, 1);
+  assert.deepEqual([...state.points], valid);
+});
 test('mask guard rejects empty and single-axis masks while accepting valid RLE', () => {
   assert.match(maskProblem([0, 0, 0, 0]), /Thiếu/);
   assert.match(maskProblem([4, 0, 0, 1, 1]), /rỗng/);

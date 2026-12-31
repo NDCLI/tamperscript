@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         CVAT Mask Guard
 // @namespace    cvat-internal-mask-guard
-// @version      1.0.0
-// @description  Ngăn mask rỗng khi vẽ hoặc sửa và tìm mask lỗi trong frame hiện tại.
+// @version      1.1.0
+// @description  Kiểm tra và khôi phục mask lỗi từ bản hợp lệ gần nhất trên thanh công cụ CVAT.
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
 // @run-at       document-start
@@ -44,10 +44,86 @@
     return null;
   }
 
+  function recoveryKey(job, frame, state) {
+    if (!Number.isInteger(job) || !Number.isInteger(frame) || !Number.isInteger(state?.clientID) ||
+        !Number.isInteger(state.label?.id) || state.shapeType !== 'mask') return null;
+    return [job, frame, state.clientID, state.serverID ?? 'new', state.label.id].join('/');
+  }
+
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { maskProblem };
+    module.exports = { maskProblem, recoveryKey };
     return;
   }
+
+  const backups = new Map();
+  const restoring = new Set();
+  function currentContext() {
+    const store = findStore();
+    const ann = store?.getState()?.annotation;
+    const job = ann?.job?.instance;
+    const frame = ann?.player?.frame?.number;
+    if (!job || Number(location.pathname.match(/\/jobs\/(\d+)/)?.[1]) !== Number(job.id) ||
+        ann.job.fetching || ann.player?.frame?.fetching || !Array.isArray(ann.annotations?.states)) return null;
+    return { store, ann, job, frame };
+  }
+
+  function remember(event) {
+    const state = event.detail?.state;
+    if (state?.shapeType !== 'mask' || maskProblem(state.points) || state.points.length > 200000) return;
+    const ctx = currentContext();
+    const key = ctx && recoveryKey(Number(ctx.job.id), ctx.frame, state);
+    if (!key) return;
+    backups.delete(key);
+    backups.set(key, [...state.points]);
+    if (backups.size > 24) backups.delete(backups.keys().next().value);
+  }
+
+  async function restoreKnownMasks() {
+    const ctx = currentContext();
+    if (!ctx) return 0;
+    let count = 0;
+    for (const state of ctx.ann.annotations.states) {
+      const key = recoveryKey(Number(ctx.job.id), ctx.frame, state);
+      const points = key && backups.get(key);
+      if (!points || restoring.has(key) || state.lock || !maskProblem(state.points) || maskProblem(points)) continue;
+      const now = currentContext();
+      if (!now || now.job !== ctx.job || now.frame !== ctx.frame ||
+          !now.ann.annotations.states.includes(state)) continue;
+      restoring.add(key);
+      const before = state.points;
+      try {
+        state.points = [...points];
+        await state.save();
+        count++;
+      } catch {
+        state.points = before;
+      } finally {
+        restoring.delete(key);
+      }
+    }
+    if (count) {
+      const now = currentContext();
+      if (now && now.job === ctx.job && now.frame === ctx.frame) {
+        const states = await ctx.job.annotations.get(ctx.frame, false, now.ann.annotations.filters || []);
+        const z = states.map(s => Number.isFinite(s.zOrder) ? s.zOrder : 0);
+        now.store.dispatch({ type: 'UPDATE_ANNOTATIONS_SUCCESS', payload: {
+          states, history: await ctx.job.actions.get(), minZ: z.length ? Math.min(...z) : 0, maxZ: z.length ? Math.max(...z) : 0,
+        } });
+      }
+    }
+    return count;
+  }
+
+  let repairTimer;
+  document.addEventListener('canvas.editstart', remember, true);
+  document.addEventListener('canvas.edited', () => {
+    clearTimeout(repairTimer);
+    repairTimer = setTimeout(() => {
+      void restoreKnownMasks().then(n => {
+        if (n) notify('Đã khôi phục ' + n + ' mask từ bản hợp lệ gần nhất.');
+      }).catch(() => notify('Chưa xác nhận được kết quả khôi phục. Hãy kiểm tra mask.'));
+    }, 700);
+  }, true);
 
   let noticeTimer;
   function notify(message) {
@@ -101,7 +177,13 @@
     return null;
   }
 
-  function showScan() {
+  async function showScan() {
+    try {
+      const restored = await restoreKnownMasks();
+      if (restored) notify('Đã khôi phục ' + restored + ' mask từ bản hợp lệ gần nhất.');
+    } catch {
+      notify('Chưa xác nhận được kết quả khôi phục. Hãy kiểm tra mask.');
+    }
     const store = findStore();
     const ann = store?.getState()?.annotation;
     if (!ann) return notify('Chưa đọc được danh sách mask của CVAT. Hãy thử khi job đã mở.');
@@ -111,7 +193,10 @@
     if (previous) previous.remove();
     const panel = document.createElement('div');
     panel.id = 'cvat-mask-guard-panel';
-    panel.style.cssText = 'position:fixed;bottom:64px;right:20px;z-index:2147483647;width:320px;max-height:45vh;overflow:auto;padding:12px;background:#172033;color:white;border-radius:8px;font:14px/1.4 system-ui;box-shadow:0 4px 18px #0006';
+    const anchor = document.getElementById('cvat-mask-guard-button')?.getBoundingClientRect();
+    panel.style.cssText = 'position:fixed;z-index:2147483647;width:340px;max-height:45vh;overflow:auto;padding:12px;background:#172033;color:white;border-radius:8px;font:14px/1.4 system-ui;box-shadow:0 4px 18px #0006';
+    panel.style.top = Math.round((anchor?.bottom || 64) + 6) + 'px';
+    panel.style.right = '16px';
     const title = document.createElement('strong');
     title.textContent = 'Frame ' + frame + ' · ' + bad.length + ' mask cần kiểm tra';
     const close = document.createElement('button');
@@ -135,19 +220,41 @@
     }
     const hint = document.createElement('div');
     hint.style.marginTop = '8px';
-    hint.textContent = bad.length ? 'Kiểm tra thẻ được đánh dấu rồi sửa hoặc xóa thủ công nếu đúng mask lỗi.' : 'Không thấy mask lỗi trong danh sách frame đang hiển thị.';
+    hint.textContent = bad.length ? 'Không có bản hợp lệ để khôi phục tự động. Chọn thẻ để kiểm tra và vẽ lại hoặc xóa đúng mask lỗi.' : 'Không thấy mask lỗi trong danh sách frame đang hiển thị.';
     panel.appendChild(hint);
     document.body.appendChild(panel);
   }
 
   function installButton() {
-    if (!location.pathname.includes('/jobs/') || document.getElementById('cvat-mask-guard-button')) return;
-    const button = document.createElement('button');
-    button.id = 'cvat-mask-guard-button';
-    button.textContent = 'Kiểm tra mask';
-    button.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:2147483646;padding:7px 12px;border:1px solid #64748b;border-radius:7px;background:#172033;color:white;cursor:pointer;font:13px system-ui';
-    button.onclick = showScan;
-    document.body.appendChild(button);
+    if (!location.pathname.includes('/jobs/')) return;
+    const fullscreen = document.querySelector('.cvat-annotation-header-fullscreen-button');
+    if (!fullscreen?.parentElement) return;
+    let button = document.getElementById('cvat-mask-guard-button');
+    if (!button) {
+      button = document.createElement('button');
+      button.id = 'cvat-mask-guard-button';
+      button.type = 'button';
+      button.title = 'Kiểm tra frame và khôi phục mask lỗi từ bản đã ghi nhớ';
+      button.setAttribute('aria-label', 'Kiểm tra và khôi phục mask');
+      button.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;gap:6px;flex:0 0 auto;min-width:122px;height:36px;margin:0 4px;padding:0 10px;border:1px solid #64748b;border-radius:7px;background:#172033;color:#fff;cursor:pointer;font:600 13px/1.2 system-ui;white-space:nowrap';
+      const ns = 'http://www.w3.org/2000/svg';
+      const icon = document.createElementNS(ns, 'svg');
+      for (const [k, v] of Object.entries({ viewBox: '0 0 24 24', width: 18, height: 18, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'aria-hidden': 'true' })) icon.setAttribute(k, v);
+      const path = document.createElementNS(ns, 'path');
+      path.setAttribute('d', 'M12 2 4 5v6c0 5 3 9 8 11 5-2 8-6 8-11V5z M8 12l3 3 5-6');
+      icon.appendChild(path);
+      const label = document.createElement('span');
+      label.textContent = 'Kiểm tra mask';
+      button.append(icon, label);
+      button.onclick = () => { void showScan(); };
+    }
+    // Keep the main userscript's buttons adjacent to the native fullscreen button.
+    const anchor = [document.getElementById('cvat-antispill-mode-button'),
+      document.getElementById('cvat-shortcut-settings-button'), fullscreen]
+      .find(el => el?.parentElement === fullscreen.parentElement);
+    if (button.parentElement !== fullscreen.parentElement || button.nextElementSibling !== anchor) {
+      anchor.before(button);
+    }
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', installButton, { once: true });
   else installButton();
