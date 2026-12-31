@@ -263,12 +263,14 @@ test('only frame alignment requires 80% and enforces the hard cut limit for head
   assert.equal(person.saved, 0);
 });
 
-test('brush fits the single best person even with a one-pixel lead, frame actions require a clear lead', () => {
+test('a close race between two people leaves the head intact in brush and frame actions', () => {
   const a = load({ fitHead: true });
   const head = mask('head', 100);
   for (const peers of [[mask('person', 55), mask('person', 45, 55)],
     [mask('person', 90), mask('person', 89)]]) {
-    assert.deepEqual([...a.planEdit(peers, head).edits[0].next], peers[0].points);
+    const plan = a.planEdit(peers, head);
+    assert.equal(plan.edits.length, 0);
+    assert.match(plan.warnings.join(' '), /Chưa xác định/);
     assert.equal(a.planFrame([head, ...peers], true).edits.length, 0);
   }
   assert.equal(a.planEdit([mask('person', 90, 0, { hidden: true })], head).edits.length, 0);
@@ -281,8 +283,8 @@ test('brush fits the single best person even with a one-pixel lead, frame action
   assert.equal(a.planFrame([head, body], true).edits.length, 0);
 });
 
-test('a newly drawn head fits without prompting even when the cut exceeds 40%', async () => {
-  for (const [via, overlap] of [['click', 79], ['n', 65], ['click', 60], ['n', 59], ['click', 10]]) {
+test('a clear match fits without prompting even when the cut exceeds 40%', async () => {
+  for (const [via, overlap] of [['click', 79], ['n', 65], ['click', 60], ['n', 59], ['click', 51]]) {
     const a = load({ fitHead: true, mode: 'off' });
     const head = mask('head', 100, 0, { serverID: undefined });
     const person = mask('person', overlap);
@@ -297,14 +299,14 @@ test('a newly drawn head fits without prompting even when the cut exceeds 40%', 
   }
 });
 
-test('manual head edits bypass both cut thresholds and undo restores the brush result', async () => {
+test('explicitly grouped head edits bypass both cut thresholds and undo restores the brush result', async () => {
   for (const [overlap, limit] of [[79, 10], [59, 40], [30, 40], [10, 40], [30, 100]]) {
     for (const [mode, via, initialSize] of [
       ['off', 'click', 110], ['off', 'n', 90], ['clip_new', 'click', 90], ['cut_others', 'n', 110],
     ]) {
       const a = load({ fitHead: true, applySameLabel: false, maxCutPercent: limit, mode });
-      const head = mask('head', initialSize);
-      const person = mask('person', overlap);
+      const head = mask('head', initialSize, 0, { group: { id: 7 } });
+      const person = mask('person', overlap, 0, { group: { id: 7 } });
       const peer = mask('head', 100);
       a.set(head, person, peer);
       const stroke = mask('head', 100).points;
@@ -341,6 +343,91 @@ test('Overwrite handles several large cuts without prompting and undoes them tog
   assert.equal(wall.points[1], 62);
 });
 
+function rectangle(name, x, y, width, height, opts = {}) {
+  return mask(name, 1, 0, { points: [0, width * height, x, y, x + width - 1, y + height - 1], ...opts });
+}
+
+test('head first: a graze never clips either head, then drawing the right person fits just the new head', async () => {
+  for (const mode of ['clip_new', 'cut_others', 'off']) {
+    for (const withHead of [false, true]) {
+      const a = load({ mode, maxCutPercent: 5 }, 'http://10.43.2.147:8080');
+      const neighbor = rectangle('person', 0, 0, 10, 24);
+      const peers = withHead ? [neighbor, rectangle('head', 0, 0, 10, 10)] : [neighbor];
+      const head = rectangle('head', 8, 0, 10, 10, { serverID: undefined });
+      const original = [...head.points];
+      a.set(...peers);
+      a.drawn(head.points);
+      a.set(...peers, head);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(head.saved, 0, mode);
+      assert.deepEqual([...head.points], original);
+      assert.match(a.messages.join(' '), /Giữ nguyên đầu/);
+      assert.ok(peers.every(s => !s.saved));
+
+      const person = rectangle('person', 10, 0, 10, 24, { serverID: undefined });
+      a.drawn(person.points);
+      a.set(...peers, head, person);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(head.saved, 1, mode);
+      assert.deepEqual([...head.points], [0, 80, 10, 0, 17, 9]);
+      assert.ok([...peers, person].every(s => !s.saved));
+      assert.equal(a.prompts.length, 0);
+      await a.runMaskAction('undo');
+      assert.deepEqual([...head.points], original);
+    }
+  }
+});
+
+test('a weak match on edit keeps the manual stroke, including when the neighbor is edited last', async () => {
+  for (const mode of ['clip_new', 'cut_others', 'off']) {
+    for (const editHead of [true, false]) {
+      const a = load({ mode }, 'http://10.43.2.12:8080');
+      const head = rectangle('head', 8, 0, 10, 10);
+      const person = rectangle('person', 0, 0, 10, 24);
+      const target = editHead ? head : person;
+      const stroke = editHead ? [0, 90, 8, 0, 16, 9] : [0, 220, 0, 0, 9, 21];
+      a.set(head, person);
+      a.edited(target, stroke);
+      target.points = [...stroke];
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(head.saved + person.saved, 0);
+      assert.deepEqual([...target.points], stroke);
+      assert.equal(a.prompts.length, 0);
+    }
+  }
+});
+
+test('a person cannot take a second ungrouped head, even if its existing head is locked and farther away', () => {
+  for (const mode of ['clip_new', 'cut_others', 'off']) {
+    const a = load({ mode }, 'http://10.43.2.12:8080');
+    const person = rectangle('person', 0, 0, 20, 30);
+    const head = rectangle('head', 14, 0, 10, 10);
+    for (const lock of [false, true]) {
+      const owned = rectangle('head', 0, 0, 10, 10, { lock });
+      for (const target of [head, person]) {
+        const plan = a.planEdit([person, owned, head], target);
+        assert.equal(plan.edits.length, 0);
+        assert.match(plan.status, /đã có đầu khác/);
+      }
+    }
+  }
+});
+
+test('unmatched heads do not fall through to same-label cleanup or erase the neighboring head', () => {
+  for (const mode of ['clip_new', 'cut_others']) {
+    const a = load({ mode });
+    const head = rectangle('head', 5, 0, 10, 10);
+    const peer = rectangle('head', 0, 0, 10, 10);
+    const left = rectangle('person', 0, 0, 10, 20);
+    const right = rectangle('person', 10, 0, 10, 20);
+    for (const people of [[], [left], [left, right]]) {
+      assert.equal(a.planEdit([head, peer, ...people], head).edits.length, 0);
+    }
+    const disabled = load({ mode, fitHead: false });
+    assert.equal(disabled.planEdit([head, peer], head).edits.length, 1);
+  }
+});
+
 test('canvas.drawn trims a single protruding pixel whether the head or person is drawn last', async () => {
   for (const drawHead of [true, false]) {
     const a = load();
@@ -366,7 +453,7 @@ test('editing a person fits the matching head only, never another person’s hea
   const a = load({ mode: 'off' });
   const person = mask('person', 100);
   const head = mask('head', 20);
-  const locked = mask('head', 20, 0, { lock: true });
+  const locked = mask('head', 20, 95, { lock: true });
   const otherPerson = mask('person', 60, 70);
   const otherHead = mask('head', 25, 90);
   a.set(person, head, otherPerson, otherHead, locked);

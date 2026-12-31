@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.13
+// @version      2.3.14
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Preserve / Overwrite / Free Draw (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -43,7 +43,7 @@
   const ANTISPILL_STORAGE_KEY = 'cvat-tools-antispill-settings-v1';
   const ANTISPILL_MAX_MASK_PIXELS = 40_000_000;
   const ANTISPILL_MODE_ORDER = ['clip_new', 'cut_others', 'off'];
-  const HEAD_HINT = 'Khi vẽ hoặc sửa đầu hay người, tự cắt phần đầu nằm ngoài mask người.';
+  const HEAD_HINT = 'Nếu đầu chỉ chạm người bên cạnh, giữ nguyên và xét lại khi vẽ người. Có thể ghép đầu và người bằng Group trong CVAT.';
   const ANTISPILL_MODE_META = {
     clip_new: {
       icon: '🛡', label: 'Preserve', color: '#08785a',
@@ -623,8 +623,22 @@
     return true;
   }
 
-  // When editing a person, only fit heads for which that person is the best match.
-  function fittedHead(plan, head, people, onlyPerson = null) {
+  // A person already covering most of another head is not a safe match for
+  // an ungrouped head. Count locked heads too, even outside the new head's box.
+  function hasOtherHead(head, person, heads) {
+    const group = groupID(person.state);
+    return heads.some(other => {
+      if (other.name !== 'head' || other.state.clientID === head.state.clientID) return false;
+      const otherGroup = groupID(other.state);
+      if (otherGroup && otherGroup !== group) return false;
+      const overlap = countOverlapPixels(other.grid, person.grid);
+      return overlap > 0 && (otherGroup || overlap * 2 > countMaskPixels(other.grid));
+    });
+  }
+
+  // null defers the entire automatic head operation. A complete match returns
+  // the original grid so ordinary overlap cleanup can still run.
+  function fittedHead(plan, head, people, onlyPerson = null, getHeads = null) {
     const h = head.grid;
     const size = countMaskPixels(h);
     const group = groupID(head.state);
@@ -639,24 +653,38 @@
       } else second = Math.max(second, overlap);
     }
     if (onlyPerson && best !== onlyPerson) return null;
-    if (!best || score === size) {
+    if (!best) {
       if (plan.brush && !onlyPerson) {
-        if (score === size && size) plan.status = 'Khớp đầu · Đầu đã nằm trọn trong mask người.';
-        else if (!size) plan.warnings.push('Khớp đầu · Mask đầu rỗng.');
-        else if (group && !people.some(p => groupID(p.state) === group)) {
+        if (!size) plan.warnings.push('Khớp đầu · Mask đầu rỗng.');
+        else if (group && !people.some(p => p.name === 'person' && groupID(p.state) === group)) {
           plan.warnings.push('Khớp đầu · Không thấy person chồng lên đầu trong nhóm #' + group + '.');
-        } else plan.warnings.push('Khớp đầu · Không thấy mask person đang hiện và chồng lên đầu.');
+        } else plan.status = 'Khớp đầu · Giữ nguyên đầu. Sẽ xét lại khi bạn vẽ người.';
       }
       return null;
     }
+    if (!plan.brush && score === size) return null;
     if (!plan.brush && score * 100 < size * 80) {
       plan.warnings.push('Giữ nguyên head #' + head.state.clientID + '. Căn chỉnh cả frame yêu cầu khớp ít nhất 80%.');
       return null;
     }
-    if (second === score || (!plan.brush && second > 0 &&
+    if (second === score || (second > 0 &&
         (second * 10 >= score * 9 || (score - second) * 100 < size * 15))) {
       plan.warnings.push('Khớp đầu · Chưa xác định được người cho head #' + head.state.clientID + ' (' + score + ' và ' + second + ' px).');
       return null;
+    }
+    if (plan.brush && !group) {
+      // Without an explicit CVAT group, the unmatched part is also a candidate:
+      // the correct person may not have been drawn yet.
+      if (score <= size - score || hasOtherHead(head, best, getHeads(best))) {
+        const reason = score <= size - score ? 'chỉ khớp một phần' : 'đã có đầu khác';
+        plan.status = 'Khớp đầu · Giữ nguyên đầu #' + head.state.clientID + '. Người #' +
+          best.state.clientID + ' ' + reason + '. Sẽ xét lại khi bạn vẽ hoặc sửa người.';
+        return null;
+      }
+    }
+    if (score === size) {
+      if (!onlyPerson) plan.status = 'Khớp đầu · Đầu đã nằm trọn trong mask người.';
+      return h;
     }
     const next = { ...h, data: new Uint8Array(h.data.length) };
     forOverlap(h, best.grid, i => { next.data[i] = 1; });
@@ -692,10 +720,13 @@
     if (!head && !person && mode === 'off') return plan;
 
     const peers = nearbyMasks(states, active, (name, other) =>
-      (head && name === 'person') || (person && name === 'head' && !other.lock) ||
+      (head && name === 'person') || (person && name === 'head') ||
       (mode !== 'off' && !(mode === 'cut_others' && other.lock) && !isMaskOverlapAllowed(active.name, name)));
     const conflicts = peers.filter(peer => !isMaskOverlapAllowed(active.name, peer.name));
-    const fitted = head && fittedHead(plan, active, peers);
+    const fitted = head && fittedHead(plan, active, peers, null,
+      body => nearbyMasks(states, body, name => name === 'head'));
+    // Do not let Preserve/Overwrite cut either head while the match is unresolved.
+    if (head && !fitted) return plan;
     let result = fitted || active.grid;
     // Test the entire remaining footprint, including overlap left over after an erasure.
     // Fit first so discarded head pixels can never cut into another mask.
@@ -721,8 +752,8 @@
         if (child.name !== 'head' || child.state.lock || !countOverlapPixels(child.grid, result)) continue;
         const others = nearbyMasks(states, child, (name, other) =>
           name === 'person' && other.clientID !== state.clientID);
-        const next = fittedHead(plan, child, [body, ...others], body);
-        if (next) propose(plan, child, next);
+        const next = fittedHead(plan, child, [body, ...others], body, () => peers);
+        if (next && next !== child.grid) propose(plan, child, next);
       }
     }
     return plan;
@@ -1131,7 +1162,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Thiết lập xử lý mask · 2.3.13';
+      title.textContent = 'Thiết lập xử lý mask · 2.3.14';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';
@@ -1196,7 +1227,7 @@
       fitCheck.checked = !!antispillSettings.fitHead;
       fitCheck.onchange = () => saveAntispillSettings({ ...antispillSettings, fitHead: fitCheck.checked });
       fitLabel.title = HEAD_HINT + (maskSettings['toggle-fit'] ? ' Bật/tắt bằng ' + maskSettings['toggle-fit'] + '.' : '');
-      fitLabel.append(fitCheck, ' Tự khớp đầu khi vẽ hoặc sửa mask đầu hay người, kể cả ở chế độ Free Draw.');
+      fitLabel.append(fitCheck, ' Tự khớp đầu khi vẽ hoặc sửa, kể cả ở Free Draw. Giữ nguyên đầu nếu chưa xác định được đúng người.');
       pop.append(fitBtn, fitLabel);
 
       const wlTitle = document.createElement('div');
