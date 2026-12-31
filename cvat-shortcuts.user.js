@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT - khóa zoom, Switch label nhanh, Edit mask và Tách biên
 // @namespace    cvat-internal-shortcuts
-// @version      2.3.12
+// @version      2.3.13
 // @description  Khóa zoom, đổi nhãn, Edit mask, chỉnh brush, Tab khóa đối tượng; Preserve / Overwrite / Free Draw (Whitelist + nút trên thanh ngang); chặn chọn chữ/menu ngoài ô nhập, giữ Alt để copy; Cắt head theo person
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -614,6 +614,11 @@
     }
     const points = encodeGridToCvatPoints(next.data, next.width, next.height, next.left, next.top);
     if (!points) return false;
+    // CVAT 2.57 cropMask returns [0, 0, 0, 0] for a single occupied row or column.
+    if (internalCVAT && (points.at(-4) === points.at(-2) || points.at(-3) === points.at(-1))) {
+      plan.warnings.push('Giữ nguyên ' + mask.name + ' #' + mask.state.clientID + ' vì phần còn lại quá mỏng để CVAT lưu.');
+      return false;
+    }
     plan.edits.push({ ...snapshot(mask.state), next: points, removed, originalSize });
     return true;
   }
@@ -700,7 +705,8 @@
       if (next.data.includes(1)) result = next;
       else plan.warnings.push('Bỏ qua phần chồng lấn để tránh xóa hết ' + active.name + ' #' + state.clientID + '.');
     }
-    if (result !== active.grid) propose(plan, active, result);
+    if (result !== active.grid && countMaskPixels(result) < countMaskPixels(active.grid) &&
+        !propose(plan, active, result)) return plan;
     if (mode === 'cut_others') {
       for (const peer of conflicts) {
         const next = copyGrid(peer.grid);
@@ -1125,7 +1131,7 @@
       const header = document.createElement('div');
       header.style.cssText = 'display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #1f2937;padding-bottom:6px;';
       const title = document.createElement('strong');
-      title.textContent = 'Thiết lập xử lý mask · 2.3.12';
+      title.textContent = 'Thiết lập xử lý mask · 2.3.13';
       const closeBtn = document.createElement('button');
       closeBtn.type = 'button';
       closeBtn.textContent = '×';

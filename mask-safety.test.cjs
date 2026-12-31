@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { test } = require('node:test');
+const { maskProblem } = require('./cvat-mask-guard.user.js');
 
 const script = fs.readFileSync(require('node:path').join(__dirname, 'cvat-shortcuts.user.js'), 'utf8');
 const source = script.slice(0, script.indexOf('  // Chặn chọn chữ vô tình')) + `
@@ -10,9 +11,9 @@ const source = script.slice(0, script.indexOf('  // Chặn chọn chữ vô tìn
     isMaskOverlapAllowed, settings: antispillSettings };
 })();`;
 
-function load(saved) {
+function load(saved, origin = 'https://app.cvat.ai') {
   let stored = saved ? { rulesVersion: 3, ...saved } : null;
-  const location = { origin: 'https://app.cvat.ai', pathname: '/tasks/2/jobs/3' };
+  const location = { origin, pathname: '/tasks/2/jobs/3' };
   const messages = [];
   const prompts = [];
   const listeners = new Map();
@@ -48,6 +49,56 @@ function load(saved) {
 }
 
 let uid = 0;
+test('mask guard rejects empty and single-axis masks while accepting valid RLE', () => {
+  assert.match(maskProblem([0, 0, 0, 0]), /Thiếu/);
+  assert.match(maskProblem([4, 0, 0, 1, 1]), /rỗng/);
+  assert.match(maskProblem([0, 3, 0, 0, 2, 0]), /hàng hoặc cột/);
+  assert.match(maskProblem([0, 3, 0, 0, 0, 2]), /hàng hoặc cột/);
+  assert.match(maskProblem([0, 5, 0, 0, 1, 1]), /không hợp lệ/);
+  assert.match(maskProblem([0, 3, 0, 0, 1, 1]), /không khớp/);
+  assert.equal(maskProblem([0, 4, 0, 0, 1, 1]), null);
+  assert.equal(maskProblem([1, 2, 1, 0, 0, 1, 1]), null);
+  assert.equal(maskProblem([1, 2, 1, 2, 3, 3, 4]), null);
+});
+
+test('internal automatic cuts never save a single remaining row or column', () => {
+  const a = load({ mode: 'clip_new' }, 'http://10.43.2.147:8080');
+  const road = mask('road', 1, 0, { points: [0, 100, 0, 0, 9, 9] });
+  const car = mask('car', 1, 0, { points: [0, 90, 0, 0, 9, 8] });
+  const plan = a.planEdit([car], road);
+  assert.equal(plan.edits.length, 0);
+  assert.match(plan.warnings.join(' '), /quá mỏng/);
+  car.points = [0, 80, 0, 0, 9, 7];
+  assert.equal(a.planEdit([car], road).edits.length, 1);
+});
+
+test('guard stops only invalid mask completions without changing their data', () => {
+  const listeners = new Map();
+  const body = { appendChild() {} };
+  const sandbox = {
+    document: {
+      body, readyState: 'loading',
+      addEventListener(name, fn) { listeners.set(name, fn); },
+      getElementById() { return null; },
+      createElement() { return { style: {}, setAttribute() {}, remove() {} }; },
+    },
+    setInterval() {}, setTimeout() {}, clearTimeout() {},
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('./cvat-mask-guard.user.js'), 'utf8'), sandbox);
+  for (const [type, shapeType, points, expected] of [
+    ['canvas.drawn', 'mask', [0, 0, 0, 0], true],
+    ['canvas.edited', 'mask', [0, 3, 0, 0, 2, 0], true],
+    ['canvas.edited', 'mask', [0, 4, 0, 0, 1, 1], false],
+    ['canvas.drawn', 'polygon', [], false],
+  ]) {
+    let stopped = false;
+    const original = [...points];
+    listeners.get(type)({ type, detail: { state: { shapeType, points }, points },
+      stopImmediatePropagation() { stopped = true; } });
+    assert.equal(stopped, expected);
+    assert.deepEqual(points, original);
+  }
+});
 function mask(name, size, x = 0, opts = {}) {
   const id = ++uid;
   return { clientID: id, serverID: id, frame: 1, label: { name }, shapeType: 'mask',
