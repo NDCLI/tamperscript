@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cứu mask trong tab CVAT đang mở</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#f1f5f9;color:#142c41;font:16px/1.55 'Segoe UI',system-ui,sans-serif}
+  main{max-width:680px;margin:clamp(18px,7vh,80px) auto;padding:0 18px}
+  article{padding:clamp(20px,5vw,42px);background:white;border:1px solid #dce5ee;border-radius:18px;box-shadow:0 14px 42px #152f4310}
+  header{color:#006e63;font-size:13px;font-weight:700;letter-spacing:1.6px}
+  h1{font-size:clamp(24px,5vw,32px);line-height:1.22;margin:14px 0}
+  p{margin:10px 0}ol{padding-left:23px;margin:24px 0 16px}li{padding-left:5px;margin-bottom:10px}
+  kbd{background:#ecf1f6;border:1px solid #d4dfeb;padding:1px 6px;border-radius:5px;white-space:nowrap}
+  a{background:#006e63;color:#fff;padding:12px 24px;font-weight:650;border-radius:9px;text-decoration:none;cursor:grab}
+  a:hover{background:#005950}button{font:inherit;color:#145674;background:white;border:1px solid #c4d3e0;border-radius:9px;padding:9px 13px;cursor:pointer}
+  section{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+  aside{padding:12px 16px;border-left:4px solid #e69d31;background:#fff7e8;border-radius:4px}
+  footer{color:#486072;font-size:14px;margin-top:22px}
+  textarea{width:100%;height:72px;margin-top:10px}
+  #msg{font-size:14px;color:#006e63}
+</style>
+</head>
+<body>
+<main>
+  <article>
+    <header>CVAT &nbsp; / &nbsp; MASK GUARD</header>
+    <h1>Cứu mask trong tab đang mở</h1>
+    <aside>Giữ nguyên tab CVAT đang báo lỗi. Đừng bấm F5 hoặc đóng tab khi còn thay đổi chưa lưu.</aside>
+    <ol>
+      <li>Nhấn <kbd>Ctrl + Shift + B</kbd> nếu chưa thấy thanh dấu trang.</li>
+      <li>Kéo nút xanh bên dưới lên thanh dấu trang của trình duyệt.</li>
+      <li>Quay lại tab CVAT đang lỗi, bấm dấu trang <strong>Cứu mask</strong> vừa tạo.</li>
+    </ol>
+    <section>
+      <a id="mask-rescue-link" hidden draggable="true" title="Kéo lên thanh dấu trang">Cứu mask</a>
+      <button id="copy" hidden type="button">Sao chép địa chỉ dấu trang</button>
+    </section>
+    <p id="mask-rescue-missing">Mở tệp này trong Chrome hoặc Edge, cùng thư mục với cvat-mask-guard.user.js.</p>
+    <p id="msg" role="status"></p>
+    <textarea id="address" hidden readonly aria-label="Địa chỉ dấu trang"></textarea>
+    <footer>
+      <p>Quét cả job chỉ đọc dữ liệu trong tab. Tải bản nháp JSON để đối chiếu trước khi sửa. Công cụ cần bạn xác nhận từng mask và không tự lưu job.</p>
+      <p>Nếu không kéo được, tạo dấu trang mới bằng <kbd>Ctrl + D</kbd>, chọn chỉnh sửa và dán địa chỉ sao chép vào ô URL của dấu trang.</p>
+      <p>Chỉ dùng với hai máy chủ CVAT nội bộ. Có thể đổi sang tiếng Anh bằng nút <strong>EN</strong> trong bảng cứu mask.</p>
+    </footer>
+  </article>
+</main>
+<script src="./cvat-mask-guard.user.js" data-mask-rescue></script>
+<script>
+  const link = document.getElementById('mask-rescue-link');
+  const msg = document.getElementById('msg');
+  const copy = document.getElementById('copy');
+  link.onclick = event => {
+    event.preventDefault();
+    msg.textContent = 'Kéo nút lên thanh dấu trang, sau đó bấm dấu trang trong tab CVAT.';
+  };
+  copy.hidden = link.hidden;
+  copy.onclick = async () => {
+    const addr = link.getAttribute('href');
+    if (!addr) return;
+    try {
+      await navigator.clipboard.writeText(addr);
+      msg.textContent = 'Đã sao chép. Dán vào ô URL khi chỉnh sửa dấu trang.';
+    } catch {
+      const field = document.getElementById('address');
+      field.hidden = false;
+      field.value = addr;
+      field.select();
+      msg.textContent = 'Nhấn Ctrl+C để sao chép rồi dán vào ô URL của dấu trang.';
+    }
+  };
+</script>
+</body>
+</html>

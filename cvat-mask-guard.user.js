@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         CVAT Mask Guard
 // @namespace    cvat-internal-mask-guard
-// @version      1.1.0
-// @description  Kiểm tra và khôi phục mask lỗi từ bản hợp lệ gần nhất trên thanh công cụ CVAT.
+// @version      1.2.0
+// @description  Bảo vệ nét vẽ, tìm mask lỗi trong cả job và khôi phục hình dạng đã lưu.
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
 // @run-at       document-start
@@ -55,6 +55,19 @@
     return;
   }
 
+  // The local installer packages just the emergency panel and its three helpers.
+  // No URL is loaded into the job and the normal brush listeners are not installed.
+  if (typeof location !== 'undefined' && location.protocol === 'file:') {
+    const install = document.getElementById('mask-rescue-link');
+    if (install && document.currentScript?.hasAttribute('data-mask-rescue')) {
+      const body = [maskProblem, findStore, currentContext, openRescue].map(fn => fn.toString()).join('\n');
+      install.href = 'javascript:' + encodeURIComponent("void (() => { 'use strict';\n" + body + '\nopenRescue();\n})()');
+      install.removeAttribute('hidden');
+      document.getElementById('mask-rescue-missing')?.remove();
+    }
+    return;
+  }
+
   const backups = new Map();
   const restoring = new Set();
   function currentContext() {
@@ -62,7 +75,8 @@
     const ann = store?.getState()?.annotation;
     const job = ann?.job?.instance;
     const frame = ann?.player?.frame?.number;
-    if (!job || Number(location.pathname.match(/\/jobs\/(\d+)/)?.[1]) !== Number(job.id) ||
+    if (!job || !Number.isInteger(frame) || !Number.isSafeInteger(job.id) ||
+        Number(location.pathname.match(/\/jobs\/(\d+)(?:\/|$)/)?.[1]) !== job.id ||
         ann.job.fetching || ann.player?.frame?.fetching || !Array.isArray(ann.annotations?.states)) return null;
     return { store, ann, job, frame };
   }
@@ -177,13 +191,230 @@
     return null;
   }
 
-  async function showScan() {
-    try {
-      const restored = await restoreKnownMasks();
-      if (restored) notify('Đã khôi phục ' + restored + ' mask từ bản hợp lệ gần nhất.');
-    } catch {
-      notify('Chưa xác nhận được kết quả khôi phục. Hãy kiểm tra mask.');
+  // Also runs as a one-shot bookmark in a tab opened before installation.
+  // Keep this self-contained apart from maskProblem, findStore and currentContext.
+  function openRescue() {
+    const allowed = ['http://10.43.2.147:8080', 'http://10.43.2.12:8080'];
+    if (!allowed.includes(location.origin)) {
+      alert('Chỉ dùng trên hai máy chủ CVAT nội bộ. / Open an internal CVAT job first.');
+      return;
     }
+    const previous = document.getElementById('cvat-mask-rescue');
+    if (previous) { previous.scrollTop = 0; return; }
+    const initial = currentContext();
+    if (!initial || typeof initial.job.annotations?.export !== 'function') {
+      alert('Chưa đọc được job đang mở. Giữ nguyên tab. / Job unavailable. Keep this tab open.');
+      return;
+    }
+    const { job, store } = initial;
+    let english = false, busy = false;
+    const t = (vi, en) => english ? en : vi;
+    const panel = document.createElement('div');
+    panel.id = 'cvat-mask-rescue';
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', 'CVAT Mask Rescue');
+    panel.style.cssText = 'position:fixed;top:104px;right:16px;z-index:2147483647;width:min(398px,calc(100vw - 32px));max-height:calc(100vh - 124px);overflow:auto;box-sizing:border-box;padding:16px;background:#fff;color:#17263d;border:1px solid #cbd5e1;border-radius:12px;box-shadow:0 12px 32px #0f172a33;font:14px/1.5 system-ui';
+    const add = (parent, tag, text, css = '') => {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      el.style.cssText = css;
+      parent.appendChild(el);
+      return el;
+    };
+    function button(parent, title, action, color = '#155e75') {
+      const el = add(parent, 'button', title, 'cursor:pointer;margin:4px 6px 2px 0;padding:6px 10px;border:0;border-radius:6px;color:white;font:600 13px system-ui;background:' + color);
+      el.type = 'button';
+      el.onclick = () => run(action);
+      return el;
+    }
+    document.body.appendChild(panel);
+    const header = add(panel, 'div', '', 'display:flex;align-items:center;gap:4px');
+    add(header, 'strong', 'Mask Rescue · Job #' + job.id, 'flex:1;font-size:16px');
+    const language = button(header, 'EN', async () => {
+      english = !english;
+      language.textContent = english ? 'VI' : 'EN';
+      await scan();
+    }, '#475569');
+    button(header, '×', () => panel.remove(), '#475569');
+    const commands = add(panel, 'div', '', 'margin-top:8px');
+    const status = add(panel, 'div', '', 'margin:8px 0;color:#075985;white-space:pre-line');
+    status.setAttribute('role', 'status');
+    const list = add(panel, 'div', '');
+    function fail(vi, en) {
+      const error = new Error(t(vi, en));
+      error.userMessage = true;
+      throw error;
+    }
+    async function run(fn) {
+      if (busy) return;
+      busy = true;
+      try { await fn(); }
+      catch (error) {
+        status.style.color = '#a52c12';
+        status.textContent = error?.userMessage ? error.message :
+          t('Chưa xác nhận được kết quả. Giữ nguyên tab và quét lại.', 'Result unconfirmed. Keep this tab open and rescan.');
+      } finally { busy = false; }
+    }
+    function context(frame) {
+      const now = currentContext();
+      if (!panel.isConnected || !now || now.job !== job || now.store !== store) {
+        fail('Job đã thay đổi. Mở lại Cứu mask.', 'Job changed. Reopen Mask Rescue.');
+      }
+      if (frame != null && now.frame !== frame) {
+        fail('Nhập ' + frame + ' vào ô frame của CVAT, nhấn Enter rồi thử lại.',
+          'Go to frame ' + frame + ' in CVAT and try again.');
+      }
+      return now.ann;
+    }
+    const zero = p => Array.isArray(p) && p.length === 4 && p.every(v => v === 0);
+    const same = (s, item) => s?.shapeType === 'mask' && s.objectType === 'shape' &&
+      s.clientID === item.clientID && (s.serverID ?? null) === (item.id ?? null) &&
+      s.frame === item.frame && s.label?.id === item.label_id;
+    const writable = (s, item) => same(s, item) && !s.lock && !s.hidden && !s.outside &&
+      !s.isGroundTruth && s.parentID == null && zero(s.points);
+    function checkTarget(item, restoring) {
+      const ann = context(item.frame);
+      if (ann.annotations.saving?.uploading || ann.job.saving || ann.player.playing ||
+          ann.editing?.objectState || ann.canvas?.brushTools?.visible || ann.canvas?.ready === false) {
+        fail('Hãy dừng phát, kết thúc chỉnh sửa và chờ CVAT lưu xong.', 'Pause playback and finish any edits or saves first.');
+      }
+      const matches = ann.annotations.states.filter(s => s.clientID === item.clientID);
+      if (matches.length !== 1 || !writable(matches[0], item)) {
+        fail('Mask đã đổi, đang ẩn, bị lọc hoặc bị khóa. Hãy kiểm tra và quét lại.',
+          'Mask changed, hidden, filtered or locked. Check it and rescan.');
+      }
+      if (restoring && globalThis.cvat?.config?.removeUnderlyingMaskPixels?.enabled !== false) {
+        fail('Cần tắt Remove underlying pixels để tránh ảnh hưởng mask khác.',
+          'Turn off Remove underlying pixels to protect other masks.');
+      }
+      return ann;
+    }
+    async function savedPoints(item) {
+      const result = await globalThis.cvat.server.request('/api/jobs/' + job.id + '/annotations',
+        { method: 'get' }, { fetchAll: false });
+      const rows = result?.data?.shapes?.filter(s => s.id === item.id);
+      const shape = rows?.length === 1 && rows[0];
+      const frame = context(item.frame).player.frame.data;
+      if (!shape || shape.type !== 'mask' || shape.frame !== item.frame || shape.label_id !== item.label_id ||
+          shape.outside || maskProblem(shape.points) || !(shape.points.at(-2) < frame?.width) ||
+          !(shape.points.at(-1) < frame?.height)) {
+        fail('Không tìm thấy bản lưu hợp lệ khớp chính xác. Giữ nguyên mask.',
+          'No valid saved copy matches this exact mask. Left unchanged.');
+      }
+      return [...shape.points];
+    }
+    async function repair(item) {
+      const restoring = item.id != null;
+      const name = 'Mask #' + item.clientID + ' · Frame ' + item.frame;
+      checkTarget(item, restoring);
+      status.style.color = '#075985';
+      status.textContent = t('Đang kiểm tra…', 'Checking…');
+      const points = restoring ? await savedPoints(item) : null;
+      checkTarget(item, restoring);
+      const ask = restoring ?
+        t('Lấy lại hình dạng đã lưu trên máy chủ? Các nét chưa lưu trong mask này không có trong bản đó.',
+          'Restore the saved shape from the server? It does not include unsaved strokes on this mask.') :
+        t('Chỉ bỏ mask mới rỗng này khỏi bản nháp? Bạn sẽ cần vẽ lại nếu muốn giữ đối tượng.',
+          'Discard just this new empty mask from the draft? Redraw it if you need this object.');
+      if (!window.confirm(name + '\n' + ask + '\n' + t('Chưa lưu lên máy chủ.', 'This will not save the job.'))) {
+        status.textContent = t('Đã hủy. Không thay đổi dữ liệu.', 'Cancelled. Nothing changed.');
+        return;
+      }
+      // Re-read the collection after every wait. Never write a stale Redux object.
+      const states = await job.annotations.get(item.frame, false, []);
+      const found = states.filter(s => s.clientID === item.clientID);
+      const target = found.length === 1 && found[0];
+      checkTarget(item, restoring);
+      if (!writable(target, item) || (!restoring && target.source !== 'manual')) {
+        fail('Dữ liệu đã thay đổi. Hãy quét lại.', 'Data changed. Rescan before proceeding.');
+      }
+      let updated;
+      if (restoring) {
+        target.points = points;
+        updated = await target.save();
+        if (!same(updated, item) || maskProblem(updated.points)) {
+          fail('Chưa xác nhận được mask đã khôi phục. Hãy quét lại.', 'Restore not verified. Rescan.');
+        }
+      } else if (!await target.delete(item.frame, false)) {
+        fail('CVAT chưa bỏ mask. Hãy kiểm tra lại.', 'CVAT did not remove the mask.');
+      }
+      const history = await job.actions.get();
+      context(item.frame);
+      if (restoring) {
+        store.dispatch({ type: 'UPDATE_ANNOTATIONS_SUCCESS',
+          payload: { states: [updated], history, minZ: updated.zOrder, maxZ: updated.zOrder } });
+      } else {
+        store.dispatch({ type: 'REMOVE_OBJECT_SUCCESS', payload: { objectState: target, history } });
+      }
+      await scan(name + ' · ' + (restoring ? t('Đã khôi phục.', 'Restored.') : t('Đã bỏ mask rỗng.', 'Empty mask discarded.')) +
+        t(' Kiểm tra rồi nhấn Ctrl+S để lưu.', ' Review and press Ctrl+S to save.'));
+    }
+    async function backup() {
+      context();
+      const data = await job.annotations.export();
+      context();
+      const file = new Blob([JSON.stringify({ jobID: job.id, draft: data })], { type: 'application/json' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(file);
+      link.download = 'cvat-job-' + job.id + '-draft-' + Date.now() + '.json';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+      status.textContent = t('Bản JSON để đối chiếu, không phải tệp nhập trực tiếp vào CVAT.',
+        'This JSON is for reference, not direct CVAT import.');
+    }
+    function showItem(item) {
+      const row = add(list, 'div', '', 'border-top:1px solid #dbe3ec;padding:10px 0');
+      const label = job.labels?.find(l => l.id === item.label_id)?.name || 'Label ' + item.label_id;
+      add(row, 'strong', 'Frame ' + item.frame + ' · #' + item.clientID + ' · ' + label);
+      const isEmpty = zero(item.points);
+      const saved = Number.isSafeInteger(item.id) && item.id > 0;
+      const description = isEmpty ? (saved ? t('Mask rỗng · Đã từng lưu', 'Empty mask · Previously saved') :
+        t('Mask rỗng · Chưa có bản trên máy chủ', 'Empty mask · No saved copy')) :
+        t(maskProblem(item.points), 'Check mask dimensions and pixel data manually.');
+      add(row, 'div', description, 'color:#92400e;margin:3px 0');
+      if (isEmpty && Number.isSafeInteger(item.clientID) && Number.isSafeInteger(item.frame) &&
+          Number.isSafeInteger(item.label_id) && (saved || (item.id == null && item.source === 'manual'))) {
+        button(row, saved ? t('Khôi phục bản đã lưu', 'Restore saved mask') :
+          t('Bỏ mask mới rỗng', 'Discard empty draft mask'), () => repair(item), saved ? '#0f766e' : '#9a3412');
+      }
+      button(row, t('Tìm thẻ', 'Find card'), () => {
+        const ann = context(item.frame);
+        const card = document.getElementById('cvat-objects-sidebar-state-item-' + item.clientID);
+        if (!card || !ann.annotations.states.some(s => same(s, item))) {
+          fail('Không thấy thẻ. Kiểm tra bộ lọc và tab Objects.', 'Check filters and the Objects tab.');
+        }
+        card.scrollIntoView({ block: 'center' });
+        card.animate?.([{ outline: '3px solid #ef8100' }, { outline: '3px solid transparent' }], 3500);
+      }, '#475569');
+    }
+    async function scan(note = '') {
+      context();
+      commands.replaceChildren();
+      button(commands, t('Quét lại', 'Rescan'), () => scan());
+      button(commands, t('Tải bản nháp JSON', 'Download draft JSON'), backup, '#475569');
+      status.style.color = '#075985';
+      status.textContent = t('Đang đọc bản nháp…', 'Reading draft…');
+      list.replaceChildren();
+      const data = await job.annotations.export();
+      if (!Array.isArray(data?.shapes)) fail('Không đọc được danh sách mask.', 'Mask list unavailable.');
+      const bad = data.shapes.filter(s => s.type === 'mask' && maskProblem(s.points));
+      const last = context().annotations.history?.undo?.at(-1);
+      status.textContent = (note ? note + '\n' : '') + (bad.length ?
+        t('Cả job · ' + bad.length + ' mask cần kiểm tra. Đến đúng frame để xử lý.',
+          'Job · ' + bad.length + ' masks to review. Go to the matching frame first.') :
+        t('Không thấy mask lỗi trong danh sách shape của job.', 'No mask issues found in job shapes.'));
+      if (bad.length) {
+        if (last) add(list, 'div', t('Thao tác cuối', 'Last action') + ' · ' + last[0] + ' · Frame ' + last[1]);
+        add(list, 'div', t('Nếu chính thao tác cuối gây lỗi, nhấn Ctrl+Z trong CVAT rồi quét lại. Bỏ mask rỗng chỉ loại bản nháp lỗi, không lấy lại nét vẽ.',
+          'If the last action caused the error, press Ctrl+Z in CVAT and rescan. Discarding an empty mask cannot restore its pixels.'),
+          'font-size:13px;color:#475569;margin:6px 0 10px');
+        for (const item of bad) showItem(item);
+      }
+    }
+    void run(scan);
+  }
+
+  function showScan() {
     const store = findStore();
     const ann = store?.getState()?.annotation;
     if (!ann) return notify('Chưa đọc được danh sách mask của CVAT. Hãy thử khi job đã mở.');
@@ -220,8 +451,14 @@
     }
     const hint = document.createElement('div');
     hint.style.marginTop = '8px';
-    hint.textContent = bad.length ? 'Không có bản hợp lệ để khôi phục tự động. Chọn thẻ để kiểm tra và vẽ lại hoặc xóa đúng mask lỗi.' : 'Không thấy mask lỗi trong danh sách frame đang hiển thị.';
+    hint.textContent = bad.length ? 'Chọn một mask để tìm thẻ tương ứng. Dùng Cứu mask để kiểm tra bản đã lưu.' : 'Không thấy mask lỗi trong danh sách frame đang hiển thị.';
     panel.appendChild(hint);
+    const rescue = document.createElement('button');
+    rescue.type = 'button';
+    rescue.textContent = 'Cứu mask · Quét cả job';
+    rescue.style.cssText = 'margin-top:10px;padding:6px 12px;background:#ccfbf1;color:#134e4a;border:0;border-radius:5px;cursor:pointer';
+    rescue.onclick = () => { panel.remove(); openRescue(); };
+    panel.appendChild(rescue);
     document.body.appendChild(panel);
   }
 
@@ -234,7 +471,7 @@
       button = document.createElement('button');
       button.id = 'cvat-mask-guard-button';
       button.type = 'button';
-      button.title = 'Kiểm tra frame và khôi phục mask lỗi từ bản đã ghi nhớ';
+      button.title = 'Kiểm tra frame hoặc quét cả job để tìm và cứu mask lỗi';
       button.setAttribute('aria-label', 'Kiểm tra và khôi phục mask');
       button.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;gap:6px;flex:0 0 auto;min-width:122px;height:36px;margin:0 4px;padding:0 10px;border:1px solid #64748b;border-radius:7px;background:#172033;color:#fff;cursor:pointer;font:600 13px/1.2 system-ui;white-space:nowrap';
       const ns = 'http://www.w3.org/2000/svg';

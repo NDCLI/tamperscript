@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { test } = require('node:test');
+require('./mask-rescue.test.cjs');
 const { maskProblem, recoveryKey } = require('./cvat-mask-guard.user.js');
 
 const script = fs.readFileSync(require('node:path').join(__dirname, 'cvat-shortcuts.user.js'), 'utf8');
