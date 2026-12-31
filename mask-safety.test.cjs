@@ -428,6 +428,38 @@ test('unmatched heads do not fall through to same-label cleanup or erase the nei
   }
 });
 
+test('a clear match still cannot turn either head into a sliver during same-label cleanup', () => {
+  const head = rectangle('head', 0, 0, 10, 10);
+  const person = rectangle('person', 0, 0, 8, 20);
+  const preserve = load({ mode: 'clip_new' });
+  // The person covers 80 px, then an overlapping larger head would take 40 more.
+  for (const x of [4, 0]) {
+    const large = rectangle('head', x, 0, 20, 10);
+    const plan = preserve.planEdit([large, person, head], head);
+    assert.equal(plan.edits.length, 0);
+    assert.equal(plan.warnings.length, 1);
+  }
+  const overwrite = load({ mode: 'cut_others' });
+  head.group = person.group = { id: 7 };
+  const small = rectangle('head', 5, 0, 5, 10);
+  const plan = overwrite.planEdit([head, person, small], head);
+  assert.equal(plan.edits.length, 1);
+  assert.equal(plan.edits[0].clientID, head.clientID);
+  assert.equal(plan.warnings.length, 1);
+});
+
+test('head matching counts painted pixels, not shared bounding boxes or padded empty rows', () => {
+  const a = load({ mode: 'clip_new' }, 'http://10.43.2.12:8080');
+  const head = rectangle('head', 10, 20, 10, 10);
+  const body = rectangle('person', 10, 20, 10, 10);
+  body.points = [80, 20, 10, 20, 19, 29];
+  assert.equal(a.planEdit([body, head], head).edits.length, 0);
+  head.points = [70, 30, 10, 20, 19, 29];
+  const plan = a.planEdit([head, body], head);
+  assert.equal(plan.edits.length, 1);
+  assert.deepEqual([...plan.edits[0].next], [0, 20, 10, 28, 19, 29]);
+});
+
 test('canvas.drawn trims a single protruding pixel whether the head or person is drawn last', async () => {
   for (const drawHead of [true, false]) {
     const a = load();

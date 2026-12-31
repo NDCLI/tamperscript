@@ -595,17 +595,24 @@
   }
 
   function subtract(grid, cutter) {
-    forOverlap(grid, cutter, i => { grid.data[i] = 0; });
+    let changed = false;
+    forOverlap(grid, cutter, i => { grid.data[i] = 0; changed = true; });
+    return changed;
   }
 
-  // Brush edits use the full committed mask. Percentage limits apply only to frame actions.
-  function propose(plan, mask, next) {
+  // A head fit and a subsequent head-to-head cut can each look reasonable in
+  // isolation. Check their combined effect against the original brush stroke.
+  function propose(plan, mask, next, cutByHead = false) {
     const originalSize = countMaskPixels(mask.grid);
     const kept = countMaskPixels(next);
     const removed = originalSize - kept;
     if (removed <= 0) return false;
     if (!kept) {
       plan.warnings.push('Giữ nguyên ' + mask.name + ' #' + mask.state.clientID + ' vì cắt hết sẽ làm mất mask.');
+      return false;
+    }
+    if (cutByHead && kept <= removed) {
+      plan.warnings.push('Giữ nguyên đầu #' + mask.state.clientID + ' vì hai mask đầu chồng lên nhau quá nhiều.');
       return false;
     }
     if (!plan.brush && (kept < 2 || removed * 100 > originalSize * antispillSettings.maxCutPercent)) {
@@ -632,7 +639,7 @@
       const otherGroup = groupID(other.state);
       if (otherGroup && otherGroup !== group) return false;
       const overlap = countOverlapPixels(other.grid, person.grid);
-      return overlap > 0 && (otherGroup || overlap * 2 > countMaskPixels(other.grid));
+      return overlap > 0 && (otherGroup !== 0 || overlap * 2 > countMaskPixels(other.grid));
     });
   }
 
@@ -667,8 +674,7 @@
       plan.warnings.push('Giữ nguyên head #' + head.state.clientID + '. Căn chỉnh cả frame yêu cầu khớp ít nhất 80%.');
       return null;
     }
-    if (second === score || (second > 0 &&
-        (second * 10 >= score * 9 || (score - second) * 100 < size * 15))) {
+    if (second > 0 && (second * 10 >= score * 9 || (score - second) * 100 < size * 15)) {
       plan.warnings.push('Khớp đầu · Chưa xác định được người cho head #' + head.state.clientID + ' (' + score + ' và ' + second + ' px).');
       return null;
     }
@@ -724,25 +730,33 @@
       (mode !== 'off' && !(mode === 'cut_others' && other.lock) && !isMaskOverlapAllowed(active.name, name)));
     const conflicts = peers.filter(peer => !isMaskOverlapAllowed(active.name, peer.name));
     const fitted = head && fittedHead(plan, active, peers, null,
-      body => nearbyMasks(states, body, name => name === 'head'));
+      body => nearbyMasks(states, body, (name, other) => name === 'head' && other.clientID !== state.clientID));
     // Do not let Preserve/Overwrite cut either head while the match is unresolved.
     if (head && !fitted) return plan;
     let result = fitted || active.grid;
+    let cutByHead = false;
     // Test the entire remaining footprint, including overlap left over after an erasure.
     // Fit first so discarded head pixels can never cut into another mask.
     if (mode === 'clip_new' && conflicts.length) {
       const next = copyGrid(result);
-      for (const peer of conflicts) subtract(next, peer.grid);
-      if (next.data.includes(1)) result = next;
-      else plan.warnings.push('Bỏ qua phần chồng lấn để tránh xóa hết ' + active.name + ' #' + state.clientID + '.');
+      let changed = false;
+      for (const peer of conflicts) {
+        if (!subtract(next, peer.grid)) continue;
+        changed = true;
+        if (head && peer.name === 'head') cutByHead = true;
+      }
+      if (changed && next.data.includes(1)) result = next;
+      else if (changed) {
+        plan.warnings.push('Bỏ qua phần chồng lấn để tránh xóa hết ' + active.name + ' #' + state.clientID + '.');
+        if (cutByHead) return plan;
+      }
     }
-    if (result !== active.grid && countMaskPixels(result) < countMaskPixels(active.grid) &&
-        !propose(plan, active, result)) return plan;
+    if (result !== active.grid && !propose(plan, active, result, cutByHead)) return plan;
     if (mode === 'cut_others') {
       for (const peer of conflicts) {
         const next = copyGrid(peer.grid);
         subtract(next, result);
-        propose(plan, peer, next);
+        propose(plan, peer, next, head && peer.name === 'head');
       }
     }
 
