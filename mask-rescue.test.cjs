@@ -82,6 +82,107 @@ function fixture(saved = true) {
     async open() { vm.runInNewContext(decodeURIComponent(bookmark().slice(11)), sandbox); await tick(); } };
 }
 
+function cardFixture() {
+  const a = fixture(false);
+  const { sandbox, ann, job, target, item } = a;
+  const doc = sandbox.document;
+  const visits = [], highlights = [], moves = [];
+  const validNeighbor = { ...target, clientID: 1800, points: [...a.valid] };
+  const later = { ...target, clientID: 455, frame: 1121, points: [...a.valid] };
+  const cards = new Map();
+  for (const id of [93, 455, 1800, 2001]) {
+    const card = doc.createElement('div');
+    card.id = 'cvat-objects-sidebar-state-item-' + id;
+    card.isConnected = true;
+    card.getClientRects = () => [{}];
+    card.getBoundingClientRect = () => ({ width: 292 });
+    card.scrollIntoView = () => visits.push(id);
+    card.animate = (_, options) => highlights.push([id, options.duration]);
+    cards.set(id, card);
+  }
+  job.startFrame = 1100;
+  job.stopFrame = 1140;
+  job.shapes.push({ ...item, clientID: 455, frame: 1121, points: [...a.valid] },
+    { ...item, clientID: 1800, points: [...a.valid] });
+  ann.player.frame.number = 1121;
+  ann.annotations.states = [later];
+  ann.sidebarCollapsed = true;
+  const tab = { selected: false, getAttribute: () => String(tab.selected), click() { tab.selected = true; } };
+  const selector = { frameNumber: 1121, startFrame: 1100, stopFrame: 1140,
+    async onInputChange(frame) {
+      moves.push(frame);
+      ann.player.frame.fetching = true;
+      setImmediate(() => {
+        ann.player.frame = { number: frame, fetching: false };
+        ann.annotations.states = [validNeighbor, { ...target }];
+      });
+    } };
+  const input = { '__reactFiber$test': { return: { memoizedProps: selector } } };
+  const original = doc.querySelector;
+  doc.querySelector = sel => {
+    if (sel.includes('.cvat-player-frame-selector')) return input;
+    if (sel === '.cvat-objects-sidebar-sider') return { click() { ann.sidebarCollapsed = false; } };
+    if (sel.includes('tab-objects')) return tab;
+    return original(sel);
+  };
+  sandbox.setTimeout = callback => setImmediate(callback);
+  return { ...a, visits, highlights, moves, cards, input, tab, selector };
+}
+
+test('Find card follows the frame and exact live identity, even with higher IDs in this and later frames', async () => {
+  for (const id of [93, 2001]) {
+    const a = cardFixture();
+    a.target.clientID = a.item.clientID = id;
+    await a.open();
+    await a.button('Tìm thẻ').onclick();
+    assert.deepEqual(a.moves, [1114]);
+    assert.equal(a.ann.sidebarCollapsed, false);
+    assert.equal(a.tab.selected, true);
+    assert.deepEqual(a.visits, [id]);
+    assert.deepEqual(a.highlights, [[id, 8000]]);
+    assert.equal(a.sandbox.document.getElementById('cvat-mask-rescue').style.right, 'auto');
+    assert.deepEqual(a.calls, []);
+    assert.deepEqual(a.events, []);
+  }
+});
+
+test('Find card refuses stale scans, missing or ambiguous objects and a different landing frame', async () => {
+  for (const change of [
+    a => { a.target.points = [...a.valid]; }, a => { a.target.label = { id: 999 }; },
+    a => { a.target.serverID = 99; }, a => { a.target.clientID = 1800; },
+    a => { a.target.frame = 1121; }, a => { a.ann.job.instance = { ...a.job }; },
+    a => { a.ann.canvas = { brushTools: { visible: true } }; },
+    a => { a.ann.player.playing = true; }, a => { a.input.disabled = true; },
+    a => { a.selector.onInputChange = () => { a.ann.player.frame.number = 1115; }; },
+    a => { a.selector.onInputChange = () => { a.ann.player.frame.number = 1114; a.ann.annotations.states = []; }; },
+    a => { a.selector.onInputChange = () => { a.ann.player.frame.number = 1114;
+      a.ann.annotations.states = [a.target, { ...a.target }]; }; },
+    a => { a.selector.onInputChange = () => { a.ann.player.frame.number = 1114;
+      a.ann.annotations.states = [{ ...a.target, points: a.valid }]; }; },
+  ]) {
+    const a = cardFixture();
+    await a.open();
+    change(a);
+    await a.button('Tìm thẻ').onclick();
+    assert.deepEqual(a.highlights, [], String(change));
+    assert.deepEqual(a.visits, []);
+    assert.deepEqual(a.calls, []);
+    assert.deepEqual(a.events, []);
+  }
+});
+
+test('installed frame scan also highlights the exact card without changing frames', async () => {
+  const a = cardFixture();
+  a.ann.player.frame.number = 1114;
+  a.ann.annotations.states = [a.target];
+  vm.runInNewContext(guard, a.sandbox);
+  a.sandbox.document.getElementById('cvat-mask-guard-button').onclick();
+  await a.nodes.find(n => n.tag === 'button' && n.textContent.startsWith('#93 ')).onclick();
+  assert.deepEqual(a.moves, []);
+  assert.deepEqual(a.highlights, [[93, 8000]]);
+  assert.deepEqual(a.calls, []);
+});
+
 test('an already-open job scans all frames without reads from the server, saves or deletes', async () => {
   const a = fixture(false);
   a.ann.player.frame.number = 1100;

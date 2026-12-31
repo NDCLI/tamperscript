@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         CVAT Mask Guard
 // @namespace    cvat-internal-mask-guard
-// @version      1.2.0
+// @version      1.2.1
 // @description  Bảo vệ nét vẽ, tìm mask lỗi trong cả job và khôi phục hình dạng đã lưu.
 // @match        http://10.43.2.147:8080/*
 // @match        http://10.43.2.12:8080/*
@@ -55,12 +55,12 @@
     return;
   }
 
-  // The local installer packages just the emergency panel and its three helpers.
+  // The local installer packages just the emergency panel and its helpers.
   // No URL is loaded into the job and the normal brush listeners are not installed.
   if (typeof location !== 'undefined' && location.protocol === 'file:') {
     const install = document.getElementById('mask-rescue-link');
     if (install && document.currentScript?.hasAttribute('data-mask-rescue')) {
-      const body = [maskProblem, findStore, currentContext, openRescue].map(fn => fn.toString()).join('\n');
+      const body = [maskProblem, findStore, currentContext, sameMask, locateCard, openRescue].map(fn => fn.toString()).join('\n');
       install.href = 'javascript:' + encodeURIComponent("void (() => { 'use strict';\n" + body + '\nopenRescue();\n})()');
       install.removeAttribute('hidden');
       document.getElementById('mask-rescue-missing')?.remove();
@@ -191,8 +191,118 @@
     return null;
   }
 
+  // Client IDs are shared across frames. Never infer a target from the newest
+  // ID, the sidebar order, or the label alone.
+  function sameMask(s, item) {
+    return s?.shapeType === 'mask' && s.objectType === 'shape' &&
+      s.clientID === item.clientID && (s.serverID ?? null) === (item.id ?? null) &&
+      s.frame === item.frame && s.label?.id === item.label_id;
+  }
+
+  async function locateCard({ store, job }, item, panel, t) {
+    const { frame, clientID } = item;
+    const pause = () => new Promise(resolve => setTimeout(resolve, 80));
+    function stop(vi, en) {
+      const err = new Error(t(vi, en));
+      err.userMessage = true;
+      throw err;
+    }
+    function read() {
+      const ann = store.getState()?.annotation;
+      if (!panel.isConnected || ann?.job?.instance !== job || ann.job.fetching ||
+          Number(location.pathname.match(/\/jobs\/(\d+)(?:\/|$)/)?.[1]) !== job.id) {
+        stop('Job đã thay đổi. Quét lại.', 'Job changed. Rescan.');
+      }
+      return ann;
+    }
+    function matches(states) {
+      const found = states.filter(s => s.clientID === clientID);
+      if (found.length !== 1 || !sameMask(found[0], item)) return false;
+      const points = found[0].points;
+      return Array.isArray(points) && points.length === item.points.length &&
+        points.every((value, index) => value === item.points[index]);
+    }
+    const manual = () => stop('Chuyển tới frame ' + frame + ' bằng ô số frame, rồi bấm Tìm thẻ.',
+      'Go to frame ' + frame + ' using the frame selector, then click Find card.');
+    const changed = () => stop('Mask đã đổi hoặc hết lỗi. Quét lại để tránh nhầm thẻ.',
+      'Mask changed or was fixed. Rescan to identify the correct card.');
+    const start = read().player.frame.number;
+    if (!Number.isSafeInteger(clientID) || !Number.isSafeInteger(frame) || !Array.isArray(item.points) ||
+        !maskProblem(item.points) || !matches(await job.annotations.get(frame, false, []))) changed();
+    const ann = read();
+    if (ann.player.frame.number !== start || ann.player.frame.fetching) manual();
+    if (frame !== start) {
+      if (ann.editing?.objectState || ann.canvas?.brushTools?.visible || ann.annotations.saving?.uploading ||
+          ann.job.saving || ann.player.playing || ann.player.navigationBlocked || ann.canvas?.ready === false) {
+        stop('Dừng phát, hoàn tất nét vẽ và chờ lưu xong trước khi đổi frame.',
+          'Pause playback, finish drawing and wait for saving to complete before switching frames.');
+      }
+      // Use CVAT's own frame selector so navigation checks remain in effect.
+      const input = document.querySelector('.cvat-player-frame-selector input, input.cvat-player-frame-selector');
+      if (!input || input.disabled) manual();
+      const key = Object.keys(input).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+      let move = null;
+      for (let node = input[key]; node; node = node.return) {
+        for (const props of [node.memoizedProps, node.alternate?.memoizedProps]) {
+          if (props?.frameNumber === start && props.startFrame === job.startFrame &&
+              props.stopFrame === job.stopFrame && typeof props.onInputChange === 'function') {
+            move = props.onInputChange;
+            break;
+          }
+        }
+        if (move) break;
+      }
+      if (!move || frame < job.startFrame || frame > job.stopFrame) manual();
+      await move(frame);
+      for (let attempt = 0; attempt < 100; attempt++) {
+        const now = read();
+        if (now.player.frame.number === frame && !now.player.frame.fetching && now.canvas?.ready !== false) break;
+        if (now.player.frame.number !== start && now.player.frame.number !== frame) manual();
+        await pause();
+      }
+    }
+    function verify() {
+      const now = read();
+      if (now.player.frame.number !== frame || now.player.frame.fetching || now.canvas?.ready === false) manual();
+      if (!now.annotations.states.some(s => s.clientID === clientID)) {
+        stop('Không thấy mask trong frame. Kiểm tra bộ lọc rồi quét lại.',
+          'Mask is missing from this frame. Check filters and rescan.');
+      }
+      if (!matches(now.annotations.states)) changed();
+      return now;
+    }
+    if (verify().sidebarCollapsed) {
+      document.querySelector('.cvat-objects-sidebar-sider')?.click();
+      await pause();
+    }
+    const tab = document.querySelector('.cvat-objects-sidebar-tabs [role="tab"][id$="-tab-objects"]');
+    if (tab && tab.getAttribute('aria-selected') !== 'true') tab.click();
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const current = verify();
+      const card = document.getElementById('cvat-objects-sidebar-state-item-' + clientID);
+      if (!current.sidebarCollapsed && card?.getClientRects().length && card.getBoundingClientRect().width > 0 &&
+          (!tab || tab.getAttribute('aria-selected') === 'true')) {
+        // Keep the rescue panel clear of the card and its Edit menu.
+        panel.style.left = '62px';
+        panel.style.right = 'auto';
+        card.scrollIntoView({ block: 'center', inline: 'nearest' });
+        for (const effect of document.getAnimations?.() || []) {
+          if (effect.id === 'cvat-guard-highlight') effect.cancel();
+        }
+        card.animate([
+          { boxShadow: 'inset 0 0 0 4px #f97316' },
+          { boxShadow: 'inset 0 0 0 4px #f97316', offset: 0.9 },
+          { boxShadow: 'inset 0 0 0 4px transparent' },
+        ], { duration: 8000, id: 'cvat-guard-highlight' });
+        return;
+      }
+      await pause();
+    }
+    stop('Mở tab Objects rồi bấm Tìm thẻ lần nữa.', 'Open Objects and click Find card again.');
+  }
+
   // Also runs as a one-shot bookmark in a tab opened before installation.
-  // Keep this self-contained apart from maskProblem, findStore and currentContext.
+  // Keep dependencies in sync with the local installer above.
   function openRescue() {
     const allowed = ['http://10.43.2.147:8080', 'http://10.43.2.12:8080'];
     if (!allowed.includes(location.origin)) {
@@ -267,10 +377,7 @@
       return now.ann;
     }
     const zero = p => Array.isArray(p) && p.length === 4 && p.every(v => v === 0);
-    const same = (s, item) => s?.shapeType === 'mask' && s.objectType === 'shape' &&
-      s.clientID === item.clientID && (s.serverID ?? null) === (item.id ?? null) &&
-      s.frame === item.frame && s.label?.id === item.label_id;
-    const writable = (s, item) => same(s, item) && !s.lock && !s.hidden && !s.outside &&
+    const writable = (s, item) => sameMask(s, item) && !s.lock && !s.hidden && !s.outside &&
       !s.isGroundTruth && s.parentID == null && zero(s.points);
     function checkTarget(item, restoring) {
       const ann = context(item.frame);
@@ -332,7 +439,7 @@
       if (restoring) {
         target.points = points;
         updated = await target.save();
-        if (!same(updated, item) || maskProblem(updated.points)) {
+        if (!sameMask(updated, item) || maskProblem(updated.points)) {
           fail('Chưa xác nhận được mask đã khôi phục. Hãy quét lại.', 'Restore not verified. Rescan.');
         }
       } else if (!await target.delete(item.frame, false)) {
@@ -372,20 +479,18 @@
         t('Mask rỗng · Chưa có bản trên máy chủ', 'Empty mask · No saved copy')) :
         t(maskProblem(item.points), 'Check mask dimensions and pixel data manually.');
       add(row, 'div', description, 'color:#92400e;margin:3px 0');
+      button(row, t('Tìm thẻ', 'Find card'), async () => {
+        status.style.color = '#075985';
+        status.textContent = t('Đang tìm thẻ ở frame ', 'Looking for the card on frame ') + item.frame + '…';
+        await locateCard(initial, item, panel, t);
+        status.textContent = 'Frame ' + item.frame + ' · ' + label + ' · #' + item.clientID +
+          t(' · Đã tô viền cam trong Objects. Chọn ⋮ → Edit để sửa.', ' · Highlighted in orange in Objects. Choose ⋮ → Edit to edit.');
+      });
       if (isEmpty && Number.isSafeInteger(item.clientID) && Number.isSafeInteger(item.frame) &&
           Number.isSafeInteger(item.label_id) && (saved || (item.id == null && item.source === 'manual'))) {
         button(row, saved ? t('Khôi phục bản đã lưu', 'Restore saved mask') :
           t('Bỏ mask mới rỗng', 'Discard empty draft mask'), () => repair(item), saved ? '#0f766e' : '#9a3412');
       }
-      button(row, t('Tìm thẻ', 'Find card'), () => {
-        const ann = context(item.frame);
-        const card = document.getElementById('cvat-objects-sidebar-state-item-' + item.clientID);
-        if (!card || !ann.annotations.states.some(s => same(s, item))) {
-          fail('Không thấy thẻ. Kiểm tra bộ lọc và tab Objects.', 'Check filters and the Objects tab.');
-        }
-        card.scrollIntoView({ block: 'center' });
-        card.animate?.([{ outline: '3px solid #ef8100' }, { outline: '3px solid transparent' }], 3500);
-      }, '#475569');
     }
     async function scan(note = '') {
       context();
@@ -400,8 +505,8 @@
       const bad = data.shapes.filter(s => s.type === 'mask' && maskProblem(s.points));
       const last = context().annotations.history?.undo?.at(-1);
       status.textContent = (note ? note + '\n' : '') + (bad.length ?
-        t('Cả job · ' + bad.length + ' mask cần kiểm tra. Đến đúng frame để xử lý.',
-          'Job · ' + bad.length + ' masks to review. Go to the matching frame first.') :
+        t('Cả job · ' + bad.length + ' mask cần kiểm tra. Bấm Tìm thẻ để mở đúng frame và tô sáng trong Objects.',
+          'Job · ' + bad.length + ' masks to review. Find card opens the frame and highlights the mask in Objects.') :
         t('Không thấy mask lỗi trong danh sách shape của job.', 'No mask issues found in job shapes.'));
       if (bad.length) {
         if (last) add(list, 'div', t('Thao tác cuối', 'Last action') + ' · ' + last[0] + ' · Frame ' + last[1]);
@@ -415,10 +520,9 @@
   }
 
   function showScan() {
-    const store = findStore();
-    const ann = store?.getState()?.annotation;
-    if (!ann) return notify('Chưa đọc được danh sách mask của CVAT. Hãy thử khi job đã mở.');
-    const frame = ann.player?.frame?.number;
+    const ctx = currentContext();
+    if (!ctx) return notify('Chưa đọc được danh sách mask của CVAT. Hãy thử khi job đã mở.');
+    const { ann, frame } = ctx;
     const bad = ann.annotations.states.filter(s => s.shapeType === 'mask' && maskProblem(s.points));
     const previous = document.getElementById('cvat-mask-guard-panel');
     if (previous) previous.remove();
@@ -439,13 +543,15 @@
       const row = document.createElement('button');
       row.textContent = '#' + state.clientID + ' · ' + (state.label?.name || '') + ' · ' + maskProblem(state.points);
       row.style.cssText = 'display:block;width:100%;margin-top:6px;text-align:left;cursor:pointer;white-space:normal';
-      row.onclick = () => {
-        const card = document.getElementById('cvat-objects-sidebar-state-item-' + state.clientID);
-        if (card) {
-          card.scrollIntoView({ block: 'nearest' });
-          card.style.outline = '2px solid #f59e0b';
-          setTimeout(() => { card.style.outline = ''; }, 4000);
-        } else notify('Không thấy thẻ mask trong danh sách đang hiển thị.');
+      const item = { clientID: state.clientID, id: state.serverID, label_id: state.label?.id,
+        frame, points: state.points?.slice() };
+      row.onclick = async () => {
+        try {
+          await locateCard(ctx, item, panel, vi => vi);
+          hint.textContent = 'Đã tô viền cam cho mask #' + item.clientID + ' trong Objects ở frame ' + frame + '.';
+        } catch (error) {
+          hint.textContent = error?.userMessage ? error.message : 'Chưa xác định được thẻ. Hãy kiểm tra lại frame.';
+        }
       };
       panel.appendChild(row);
     }
